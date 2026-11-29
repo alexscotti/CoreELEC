@@ -35,7 +35,13 @@ PKG_TOOLCHAIN="manual"
 # a different display needs them re-read. Also shutdownstate, addons
 # update mode, the DV LED and the playlists path.
 #
-# Also: the timezone (and tz-data ordered after usercache), Kodi restarted
+# NOT the timezone: the theater overlay's symphony-timezone sets it from the
+# site's registry (symphony:timezone), else an internet lookup, and writes
+# /storage/.cache/timezone for tz-data on the next boot. A zone baked in
+# here put staten's box on Seattle time (2026-11-29). tz-data stays
+# ordered after usercache so it reads that file.
+#
+# Also: Kodi restarted
 # 100ms after it quits (kodi-restart-fast.conf: the Symphony GUI's black gap), the persistent
 # journal, SSH via sshd.conf, Samba ON via samba.conf (opt-in in every other
 # build; we move files to the box with it in development - samba.disabled,

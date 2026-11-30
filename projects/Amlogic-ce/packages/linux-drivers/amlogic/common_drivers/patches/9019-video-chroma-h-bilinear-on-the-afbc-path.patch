@@ -1,0 +1,46 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: video: chroma_h_bilinear - the AFBC path may interpolate chroma horizontally
+
+The AFBC path (HEVC: every UHD disc) brings 4:2:0 chroma up to 4:4:4 by
+repeating each sample horizontally, where the linear path (AVC, VC-1,
+MPEG-2) interpolates. Read on an AM9 Pro: AFBC_VD_CFMT_CTRL 0x10310c11
+(HFORMATTER_REPEAT), VIU_VD1_FMT_CTRL 0x20310c11 (bilinear). When the box is
+the upsampler (a 4:4:4 output), that is nearest-neighbour chroma on UHD.
+
+New module parameter chroma_h_bilinear (0 = unchanged): 1 clears
+HFORMATTER_REPEAT on the AFBC path, except under Dolby Vision and under
+chroma_passthrough's horizontal repeat. VD1 only.
+---
+ drivers/media/video_sink/video_hw.c | 14 ++++++++++++++
+ 1 file changed
+
+--- a/drivers/media/video_sink/video_hw.c
++++ b/drivers/media/video_sink/video_hw.c
+@@ -926,6 +926,17 @@
+ static uint chroma_passthrough;
+ MODULE_PARM_DESC(chroma_passthrough, "\n chroma_passthrough\n");
+ module_param(chroma_passthrough, uint, 0664);
++
++/*
++ * The AFBC (compressed: HEVC, every UHD disc) path's chroma formatter
++ * repeats each chroma sample horizontally - nearest neighbour - where the
++ * linear path interpolates (bilinear). 1 = interpolate on the AFBC path too,
++ * when this box is the one upsampling: not under Dolby Vision (which keeps
++ * its repeat) and not under chroma_passthrough's horizontal repeat.
++ */
++static uint chroma_h_bilinear;
++MODULE_PARM_DESC(chroma_h_bilinear, "\n chroma_h_bilinear\n");
++module_param(chroma_h_bilinear, uint, 0664);
+ u32 pic_axis[4][4];
+ /*********************************************************
+  * Utils APIs
+@@ -2367,6 +2378,9 @@
+ 		else
+ 			r |= VFORMATTER_RPTLINE0_EN |
+ 				(0xc << VFORMATTER_INIPHASE_BIT);
++		if (chroma_h_bilinear && !(chroma_passthrough & 1) &&
++		    !is_amdv_on() && !is_dovi_tv_on())
++			r &= ~HFORMATTER_REPEAT;
+ 		if (cpu_after_eq(MESON_CPU_MAJOR_ID_TL1)) {
+ 			if ((type & VIDTYPE_VIU_444) ||
+ 			    (type & VIDTYPE_RGB_444)) {

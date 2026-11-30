@@ -1,0 +1,33 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: drm/hdmitx: a colour format the commit forces is not re-decided in atomic_check
+
+With hdr_policy 1 (follow source) - CoreELEC's setting - or the DV policy at
+force output mode, meson_hdmitx_encoder_atomic_check re-decides the colour
+format on every commit, overwriting what the connector's color_space /
+color_depth properties asked for. A forced YUV422 12-bit (Kodi's Source
+direct) went out as the auto choice, YUV444 10-bit, on an AM9 Pro
+(2026-11-30). Keep a forced format: atomic_mode_set already validates it
+against the mode (hdmitx_common_chk_mode_attr_sup) and decides when it is
+not supported.
+---
+ drivers/drm/meson_hdmi.c | 9 +++++++--
+ 1 file changed
+
+--- a/drivers/drm/meson_hdmi.c
++++ b/drivers/drm/meson_hdmi.c
+@@ -2164,8 +2164,13 @@
+ 	}
+ 
+ 	/*The recovery mode not have composer to set attr*/
+-	if ((!meson_crtc_state->uboot_mode_init && am_hdmi_info.recovery_mode) ||
+-	    (get_hdr_policy() == 1) || (get_amdv_policy() == AMDV_FORCE_OUTPUT_MODE))
++	/* A colour format the commit forces (color_depth sets color_force) is
++	 * kept: atomic_mode_set checks it against the mode and falls back to
++	 * deciding when it is not supported.
++	 */
++	if (!hdmitx_state->color_force &&
++	    ((!meson_crtc_state->uboot_mode_init && am_hdmi_info.recovery_mode) ||
++	     (get_hdr_policy() == 1) || (get_amdv_policy() == AMDV_FORCE_OUTPUT_MODE)))
+ 		meson_hdmitx_decide_color_attr(common, meson_crtc_state,
+ 						 attr, sequence_id);
+ 

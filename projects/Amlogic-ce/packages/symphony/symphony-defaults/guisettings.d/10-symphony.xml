@@ -5,6 +5,7 @@
   <setting id="audiooutput.passthrough">true</setting>
   <setting id="audiooutput.passthroughdevice">ALSA:hdmi:CARD=AMLAUGESOUND,DEV=0|AML-AUGESOUND</setting>
   <setting id="audiooutput.streamsilence">0</setting>
+  <setting id="videoplayer.adjustrefreshrate">2</setting>
   <setting id="videoplayer.stereoscopicplaybackmode">1</setting>
   <setting id="coreelec.amlogic.dolbyvision.cmv40.append">4</setting>
   <setting id="filecache.memorysize">128</setting>

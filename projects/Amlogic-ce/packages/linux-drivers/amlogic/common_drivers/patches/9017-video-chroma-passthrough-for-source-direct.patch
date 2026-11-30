@@ -1,0 +1,76 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: video: chroma_passthrough - the VD1 chroma formatter repeats instead of interpolating
+
+For Kodi's Source direct. The formatter brings a 4:2:0 / 4:2:2 picture up to
+4:4:4 for the VPP; the HDMI path then takes a 4:2:2 or 4:2:0 output back down
+by averaging each pixel pair (and, for 4:2:0, each line pair). With the
+formatter interpolating, that round trip blurs the source's chroma; with it
+repeating, the average of two equal samples is the sample, so the sink gets
+the source's own chroma to upsample itself.
+
+New module parameter chroma_passthrough (0 = unchanged):
+  bit 0 - horizontal: HFORMATTER_REPEAT on the linear (NV12/NV21) path, as the
+          AFBC path and Dolby Vision already do
+  bit 1 - vertical, for a 4:2:0 output: VFORMATTER_ALWAYS_RPT with initial
+          phase 0, as Dolby Vision TV mode already does
+VD1 only; interlaced and MVC sources keep their own phases.
+---
+ drivers/media/video_sink/video_hw.c | 28 +++++++++++++++++++++++++---
+ 1 file changed
+
+--- a/drivers/media/video_sink/video_hw.c
++++ b/drivers/media/video_sink/video_hw.c
+@@ -912,6 +912,20 @@
+ u32 g_mosaic_mode;
+ MODULE_PARM_DESC(g_mosaic_mode, "\n g_mosaic_mode\n");
+ module_param(g_mosaic_mode, uint, 0664);
++
++/*
++ * Source direct (Symphony): the chroma formatter that brings a 4:2:0 or
++ * 4:2:2 picture up to 4:4:4 repeats samples instead of interpolating them,
++ * so the HDMI path's 4:2:2 / 4:2:0 conversion (average of each pixel / line
++ * pair) hands the sink the source's own chroma samples.
++ *   bit 0: horizontal - repeat each chroma sample (4:2:2 and 4:2:0 output)
++ *   bit 1: vertical - repeat each chroma line (4:2:0 output only; 4:2:2
++ *          carries full vertical chroma, so it is interpolated there)
++ * VD1 only, progressive and non-MVC sources; Dolby Vision keeps its own.
++ */
++static uint chroma_passthrough;
++MODULE_PARM_DESC(chroma_passthrough, "\n chroma_passthrough\n");
++module_param(chroma_passthrough, uint, 0664);
+ u32 pic_axis[4][4];
+ /*********************************************************
+  * Utils APIs
+@@ -2345,7 +2359,9 @@
+ 			HFORMATTER_EN |
+ 			(0x8 << VFORMATTER_PHASE_BIT) |
+ 			VFORMATTER_EN;
+-		if (is_dovi_tv_on())
++		if (is_dovi_tv_on() ||
++		    ((chroma_passthrough & 2) && !is_mvc &&
++		     !(type & VIDTYPE_TYPEMASK)))
+ 			r |= VFORMATTER_ALWAYS_RPT |
+ 				(0x0 << VFORMATTER_INIPHASE_BIT);
+ 		else
+@@ -2652,7 +2668,7 @@
+ 				(HFORMATTER_YC_RATIO_2_1 |
+ 				hphase |
+ 				HFORMATTER_EN);
+-		if (is_amdv_on())
++		if (is_amdv_on() || (chroma_passthrough & 1))
+ 			hformatter |= HFORMATTER_REPEAT;
+ 		vrepeat = VFORMATTER_RPTLINE0_EN;
+ 		vini_phase = (0xc << VFORMATTER_INIPHASE_BIT);
+@@ -2675,6 +2691,12 @@
+ 		} else if (is_mvc) {
+ 			/* mvc source */
+ 			vini_phase = (0xe << VFORMATTER_INIPHASE_BIT);
++		} else if ((chroma_passthrough & 2) &&
++			   !(type & VIDTYPE_TYPEMASK) &&
++			   !(type & VIDTYPE_VIU_422)) {
++			/* source direct, 4:2:0 out: each chroma line twice */
++			vini_phase = (0 << VFORMATTER_INIPHASE_BIT);
++			vrepeat = VFORMATTER_ALWAYS_RPT;
+ 		} else if (type & VIDTYPE_TYPEMASK) {
+ 			/* interlace source */
+ 			if ((type & VIDTYPE_TYPEMASK) ==

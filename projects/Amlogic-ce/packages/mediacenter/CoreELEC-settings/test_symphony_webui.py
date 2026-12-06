@@ -118,6 +118,19 @@ def mdns_parser_tests():
     except (ValueError, IndexError, struct.error):
         check(True, 'mDNS: compression loop rejected')
 
+    # servreg's records name <host>-svc.local (2026-11-20); every host on
+    # the channel must still be listed, labelled <machine>-<ch>, linked at
+    # avahi's name, and this box left out (it publishes webui.coreelec).
+    links = w.host_links({'symphony-base-0-svc.local': {'macro'},
+                          'symphony-disks-0-svc.local': {'diskmgr'},
+                          'symphony-gui-0.local': {'gui'},
+                          'symphony-coreelec-0-svc.local': {'webui.coreelec'},
+                          'other.local': {'x'}}, 'symphony-coreelec-0')
+    check(links == [('base-0', 'http://symphony-base-0.local/'),
+                    ('disks-0', 'http://symphony-disks-0.local/'),
+                    ('gui-0', 'http://symphony-gui-0.local/')],
+          'host list: -svc hosts listed as <machine>-<ch>, self left out (%s)' % links)
+
 
 IMAGE_NAME = 'CoreELEC-Amlogic-no.aarch64-22.0-Symphony_20261027-am9pro-usb.img.gz'
 # The stub installer also records whether the stick's extension came along.

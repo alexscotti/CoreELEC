@@ -838,7 +838,7 @@ def render_page(message=''):
 # ---------------------------------------------------------- other hosts (mDNS)
 # The Pi pages list the other machines from srvloc; the box has no srvloc, so
 # it browses mDNS itself, for the same _symphony<channel>._tcp services srvloc
-# publishes, and lists every host that answers. Not avahi-browse: services
+# publishes, and lists every host that answers (host_links). Not avahi-browse: services
 # with a dot in their name (symphony.relay, player.oppo) are published with
 # the dot unescaped, so avahi parses "symphony" + type "relay._symphony0._tcp"
 # and cannot resolve them - relay, whose only service is dotted, vanished. A
@@ -922,18 +922,29 @@ def other_hosts():
     return _hosts['list']
 
 
+def host_links(hosts, me):
+    """[(label, url)], sorted, for the SRV target hosts of one browse:
+    ("base-0", "http://symphony-base-0.local/"), the Pi webui's own labels.
+    servreg names its records symphony-<machine>-<ch>-svc.local (its own name,
+    not avahi's) and an older Pi image symphony-<machine>-<ch>.local; both are
+    the machine at avahi's symphony-<machine>-<ch>.local. `me` (this box's
+    nodename) is left out: this box publishes too (webui.coreelec)."""
+    out = set()
+    for host in hosts:
+        m = re.match(r'^symphony-(.+-\d)(?:-svc)?\.local$', host)
+        if m and 'symphony-' + m.group(1) != me:
+            out.add((m.group(1), 'http://symphony-%s.local/' % m.group(1)))
+    return sorted(out)
+
+
 def browse_hosts_forever():
     me = os.uname().nodename
     while True:
         ok = False
         try:
             found = mdns_browse('_symphony%s._tcp.local.' % channel())
-            lst = []
-            for host in found:
-                m = re.match(r'^symphony-(.+)-\d\.local$', host)
-                if m and host != me + '.local':
-                    lst.append((m.group(1), 'http://%s/' % host))
-            _hosts['list'] = sorted(set(lst))
+            lst = host_links(found, me)
+            _hosts['list'] = lst
             _hosts['at'] = time.time()
             ok = bool(lst)
         except OSError as e:

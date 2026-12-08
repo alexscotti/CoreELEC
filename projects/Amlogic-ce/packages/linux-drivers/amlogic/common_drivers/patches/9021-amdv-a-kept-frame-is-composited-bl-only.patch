@@ -1,0 +1,71 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: amdv: a kept frame is composited BL-only
+
+Rewinding or fast forwarding a profile-7 FEL title showed one picture, then
+black, then the next picture, about once a second. Measured on John Wick 3
+at -2x on the AM9 Pro: picture for 0.4-0.65s, black for 0.4-0.6s, every step.
+An HDR10 title rewinds without the gaps.
+
+Each trick-play step is a seek and a decoder reset. At the reset
+video_vf_unreg_provider() keeps the BL picture ("keep video successful",
+black_out:0) and drops cur_dispbuf2, so the next vsync turns the EL layer
+off - a kprobe on safe_switch_videolayer shows exactly one layer=1 on=0
+call per step, from post_vsync_process. Nothing else moves: disable_video
+stays 0, video_global_output 1, set_video_mute is never called, VD1 stays
+enabled on the kept frame.
+
+What is left is the state 0012 describes: the setting last handed to core1a
+still has el_flag set, so it composites an enhancement layer whose source
+layer is off, and that composite is black. 0012 clears el_flag in the parse
+of a toggling frame; a kept frame never toggles and never reaches the parse,
+so the latched setting stands until the next keyframe arrives with both
+layers.
+
+Confirmed on the box before this patch: with "enable_fel 0" written to
+/sys/class/amdolby_vision/debug during the same rewind, so every frame is
+composited BL-only, the black gaps are gone.
+
+Clear el_flag and el_halfsize_flag (the pair, for the reason given in 0012)
+in the setting itself when the frame on VD1 is a kept one, and toggle once
+so core1a is reprogrammed with the composer off. The control path is not
+re-run - the instance was unmapped with the provider and has no metadata.
+dv_inst[].el_flag is not touched, so the first real frame after the reset
+restores dual layer through the usual parse.
+---
+ drivers/media/enhancement/amdolby_vision/amdv.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+--- a/drivers/media/enhancement/amdolby_vision/amdv.c
++++ b/drivers/media/enhancement/amdolby_vision/amdv.c
+@@ -13775,6 +13775,31 @@ static int amdolby_vision_process_v2_stb
+ 	} else {
+ 		vd2_inst_id = -1;
+ 	}
++
++	/* A kept frame has no enhancement layer. video_vf_unreg_provider()
++	 * keeps the BL picture in vf_local and drops cur_dispbuf2, so the next
++	 * vsync switches the EL layer off (dvel_swap_frame(NULL)), while the
++	 * setting last handed to core1a still says el_flag. That is the black
++	 * composite of 0012, reached without a parse: no frame toggles while a
++	 * frame is kept, so nothing re-decides el_flag until new content
++	 * arrives. Every decoder reset keeps a frame - each step of a rewind or
++	 * fast forward, each seek - so a FEL title showed one picture, then
++	 * black until the next keyframe.
++	 *
++	 * Clear the pair in the setting itself and toggle once so core1a is
++	 * reprogrammed composer-off. The control path is not re-run: the
++	 * instance was unmapped with the provider and has no metadata to run it
++	 * on. dv_inst[].el_flag is left alone, so the first real frame after
++	 * the reset restores dual layer through the usual parse.
++	 */
++	if (vf && toggle_mode_1 == 2 &&
++	    new_m_dovi_setting.input[0].el_flag) {
++		new_m_dovi_setting.input[0].el_flag = 0;
++		new_m_dovi_setting.input[0].el_halfsize_flag = 0;
++		amdv_set_toggle_flag(1);
++		if (debug_dolby & 2)
++			pr_dv_dbg("kept frame %p: no el, composite bl only\n", vf);
++	}
+ 	/*pr_info("rdma read 6077 %x, read %x\n",*/
+ 			/*VSYNC_RD_DV_REG(OSD_DOLBY_BYPASS_EN),*/
+ 			/*READ_VPP_DV_REG(OSD_DOLBY_BYPASS_EN));*/

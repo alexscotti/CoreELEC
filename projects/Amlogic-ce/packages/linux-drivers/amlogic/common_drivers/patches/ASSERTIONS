@@ -177,3 +177,7 @@ drivers/media/enhancement/amdolby_vision/amdv.c:					dvel_vf_put(el_vf);:2
 # --- 9016: the custom EDID property is parsed a byte at a time ---
 drivers/media/vout/hdmitx21/hdmi_tx_main.c:"%02hhx", &hdev->tx_comm.custom_EDID_buf[i]);:1
 drivers/media/vout/hdmitx20/hdmi_tx_main.c:"%02hhx", &hdev->tx_comm.custom_EDID_buf[i]);:1
+
+# --- 9021: a kept frame (decoder reset, trick play) is composited BL-only ---
+drivers/media/enhancement/amdolby_vision/amdv.c:kept frame %p: no el, composite bl only:1
+drivers/media/enhancement/amdolby_vision/amdv.c:	if (vf && toggle_mode_1 == 2 &&:1

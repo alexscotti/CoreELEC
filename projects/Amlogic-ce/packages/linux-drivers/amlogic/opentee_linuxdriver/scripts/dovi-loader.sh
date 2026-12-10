@@ -61,8 +61,11 @@ load_dovi() {
     case "$a" in SYSTEM_IMAGE=*SYSTEM_[AB]) DOVI_KO_SLOT="/flash/dovi_${a##*_}.ko" ;; esac
   done
 
-  # local dovi.ko
-  for DOVI_KO_STORAGE in ${DOVI_KO_SLOT} \
+  # local dovi.ko. /run/symphony/dovi.ko is symphony-dovi's corrected copy of
+  # the first module below that exists; when it will not load, the module it
+  # was made from is next.
+  for DOVI_KO_STORAGE in /run/symphony/dovi.ko \
+                         ${DOVI_KO_SLOT} \
                          /storage/.config/dovi.ko \
                          /flash/dovi.ko \
                          /storage/dovi.ko \

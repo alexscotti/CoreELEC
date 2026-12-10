@@ -284,7 +284,17 @@ def main():
                'dovi_why=\ndovi_name=dovi_gen_5_15_2026\ndovi_kernel=5.15.170\n'
                'dovi_loaded=dovi_gen_5_15_2026\n')
         check(d == {'loaded': True, 'module': 'dovi_gen_5_15_2026', 'kernel': '5.15.170',
-                    'source': 'usb', 'why': ''}, 'status.json: a captured module that loaded')
+                    'source': 'usb', 'why': '', 'corrections': []},
+              'status.json: a captured module that loaded')
+        d = dv('dovi=/storage/.config/dovi.ko\ndovi_module=dovi_gen_5_15_2026, kernel 5.15.170\n'
+               'dovi_why=\ndovi_name=dovi_gen_5_15_2026\ndovi_kernel=5.15.170\n'
+               'dovi_loaded=dovi_gen_5_15_2026\n'
+               'dovi_corrections=hlg_ootf,sat_lut_rounding,tone_lut_rounding\ndovi_uncorrected=\n')
+        check(d['corrections'] == ['hlg_ootf', 'sat_lut_rounding', 'tone_lut_rounding'],
+              'status.json: the corrections in the loaded module')
+        d = dv('dovi=/storage/.config/dovi.ko\ndovi_module=x\ndovi_why=\ndovi_name=dovi_gen\n'
+               'dovi_kernel=5.15.170\ndovi_loaded=\ndovi_corrections=hlg_ootf\n')
+        check(d['corrections'] == [], 'status.json: no corrections claimed for a module that did not load')
         d = dv('dovi=\ndovi_module=\ndovi_why=absent\ndovi_name=\ndovi_kernel=\ndovi_loaded=\n')
         check(not d['loaded'] and d['why'] == 'absent' and d['source'] == '',
               'status.json: no module anywhere says absent')

@@ -260,6 +260,152 @@ has "captured" "captured from the stick"
   && ok "the sticks were left untouched" || bad "something was written to a stick"
 [ -e $R/sticks/sym/dovi.ko ] && bad "a copy appeared in the stick root" || ok "no copy made in the stick root"
 
+# --- corrections: a corrected copy in /run for dovi-loader, the original untouched
+# A module WITH a symbol table and the two functions the corrections look in.
+cat > $T/mkfull.py <<'PY'
+import struct, sys
+NOP = 0xd503201f
+L2PQ = [NOP, 0x937efd08, 0x0b080128, NOP]
+CTC = [NOP, 0x11200008, NOP, 0x11000808, NOP, 0x11200008, 0x11000808, 0x11200008, 0x11000808,
+       NOP, 0x1140098c, 0x12103d8d, 0x53107d8c, NOP]
+
+def mod(path, variant):
+    ctc = list(CTC)
+    if variant == 'context':
+        ctc[11] = NOP                       # not the instruction that must follow
+    if variant == 'count':
+        ctc += [0x11200008]                 # a fourth occurrence
+    text = struct.pack('<%dI' % (len(L2PQ) + len(ctc)), *(L2PQ + ctc))
+    info = b''.join(b'%s\0' % s.encode() for s in (
+        'name=dovi_gen_5_15_2026', 'description=Amlogic Dolby Vision Driver', 'license=AML',
+        'vermagic=5.15.170-android14-11-g7f9c2d1e4b68-dirty SMP preempt mod_unload modversions aarch64'))
+    names = b'\0.modinfo\0.shstrtab\0.text\0.symtab\0.strtab\0'
+    strtab = b'\0L2PQXLut\0CreateToneCurve\0'
+    funcs = [] if variant == 'stripped' else [(1, 0, len(L2PQ) * 4), (10, len(L2PQ) * 4, len(ctc) * 4)]
+    symtab = bytes(24) + b''.join(struct.pack('<IBBHQQ', n, 0x12, 0, 3, v, sz) for n, v, sz in funcs)
+    shnum = 6
+    data = 64 + 64 * shnum
+    offs, pos = [], data
+    for blob in (info, names, text, symtab, strtab):
+        offs.append(pos); pos += len(blob)
+    eh = bytearray(64)
+    eh[0:7] = b'\x7fELF\x02\x01\x01'
+    struct.pack_into('<HHI', eh, 16, 1, 183, 1)
+    struct.pack_into('<Q', eh, 40, 64)
+    struct.pack_into('<HHH', eh, 58, 64, shnum, 2)
+
+    def sh(name, typ, off, size, link=0):
+        return struct.pack('<IIQQQQIIQQ', names.index(name) if name else 0, typ, 0, 0, off, size, link, 0, 0, 0)
+
+    shdrs = (sh(None, 0, 0, 0) + sh(b'.modinfo', 1, offs[0], len(info)) + sh(b'.shstrtab', 3, offs[1], len(names))
+             + sh(b'.text', 1, offs[2], len(text)) + sh(b'.symtab', 2, offs[3], len(symtab), 5)
+             + sh(b'.strtab', 3, offs[4], len(strtab)))
+    open(path, 'wb').write(bytes(eh) + shdrs + info + names + text + symtab + strtab)
+
+mod(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else '')
+PY
+full() { python3 $T/mkfull.py "$@"; }
+# how many 4-byte words differ between two files of the same size
+words() { python3 -c "
+import sys
+a,b=open(sys.argv[1],'rb').read(),open(sys.argv[2],'rb').read()
+print(-1 if len(a)!=len(b) else sum(a[i:i+4]!=b[i:i+4] for i in range(0,len(a),4)))" "$1" "$2"; }
+P=$R/run/symphony/dovi.ko
+
+reset; full $R/storage/.config/dovi.ko; cp $R/storage/.config/dovi.ko $T/orig.ko; devs ""
+run scan
+[ "$(cat $R/rc)" = 0 ] && ok "scan exits 0 after correcting" || bad "rc $(cat $R/rc)"
+has "correction hlg_ootf: applied" "the HLG correction is logged"
+has "correction tone_lut_rounding: applied" "the tone rounding correction is logged"
+has "correction sat_lut_rounding: applied" "the saturation rounding correction is logged"
+[ -f $P ] && ok "a corrected copy is in /run/symphony" || bad "no corrected copy"
+cmp -s $R/storage/.config/dovi.ko $T/orig.ko && ok "the module on /storage is untouched" || bad "the captured module was modified"
+[ "$(words $T/orig.ko $P)" = 5 ] && ok "exactly the 5 expected instructions differ" || bad "$(words $T/orig.ko $P) words differ"
+python3 - $P <<'PY' && ok "the corrected words are the intended ones, and only in the first branch" || bad "wrong words in the corrected copy"
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+i = b.index(struct.pack('<I', 0x9362fd08))                 # the corrected asr
+w = struct.unpack_from('<18I', b, i - 4)
+NOP = 0xd503201f
+want = [NOP, 0x9362fd08, 0x0b080128, NOP,
+        NOP, 0x11400808, NOP, 0x11400808, NOP, 0x11400808, 0x11000808, 0x11200008, 0x11000808,
+        NOP, 0x1140218c, 0x12103d8d, 0x53107d8c, NOP]
+sys.exit(0 if list(w) == want else 1)
+PY
+run status
+has "dovi_corrections=hlg_ootf,sat_lut_rounding,tone_lut_rounding" "status lists the corrections in the loaded copy"
+has "^dovi_uncorrected=$" "status has nothing left uncorrected"
+
+# --- a captured module is corrected in the same boot
+reset; full $R/sticks/plain/dovi.ko; devs "/dev/sda1=$R/sticks/plain"
+run scan
+has "captured" "captured from the stick"
+[ -f $P ] && ok "and corrected in the same boot" || bad "no corrected copy after a capture"
+
+# --- a module the corrections do not match loads as it is
+reset; good $R/storage/.config/dovi.ko; devs ""
+run scan
+has "no function L2PQXLut" "a module without the function is reported"
+[ -e $P ] && bad "a corrected copy was written with nothing corrected" || ok "no corrected copy: the loader takes the original"
+run status
+has "^dovi_corrections=$" "status shows no corrections"
+has "dovi_uncorrected=.*tone_lut_rounding: no function CreateToneCurve" "status says why"
+
+reset; full $R/storage/.config/dovi.ko stripped; devs ""
+run scan
+[ -e $P ] && bad "corrected a module with no symbols" || ok "a module with no function symbols is left alone"
+
+# --- one correction that does not match is skipped; the others are made
+reset; full $R/storage/.config/dovi.ko context; cp $R/storage/.config/dovi.ko $T/orig.ko; devs ""
+run scan
+has "correction tone_lut_rounding: CreateToneCurve: expected 1140098c 1 time(s), found 0" "a different following instruction skips that correction"
+has "correction hlg_ootf: applied" "the others are still made"
+[ "$(words $T/orig.ko $P)" = 4 ] && ok "4 instructions differ without it" || bad "$(words $T/orig.ko $P) words differ"
+
+reset; full $R/storage/.config/dovi.ko count; cp $R/storage/.config/dovi.ko $T/orig.ko; devs ""
+run scan
+has "correction sat_lut_rounding: CreateToneCurve: expected 11200008 3 time(s), found 4" "an unexpected number of occurrences skips that correction"
+[ "$(words $T/orig.ko $P)" = 2 ] && ok "none of its sites were changed" || bad "$(words $T/orig.ko $P) words differ"
+
+# --- the switch: empty = load the module as supplied
+reset; full $R/storage/.config/dovi.ko; : > $R/storage/.config/dovi.nopatch; devs ""
+run scan
+has "loading .*dovi.ko uncorrected" "an empty dovi.nopatch is logged"
+[ -e $P ] && bad "a corrected copy exists with dovi.nopatch" || ok "no corrected copy with an empty dovi.nopatch"
+run status
+has "dovi_uncorrected=.*hlg_ootf: switched off" "status says they are switched off"
+
+# --- the switch: names = leave those out
+reset; full $R/storage/.config/dovi.ko; cp $R/storage/.config/dovi.ko $T/orig.ko
+printf 'sat_lut_rounding\nhlg_ootf\n' > $R/storage/.config/dovi.nopatch; devs ""
+run scan
+has "correction sat_lut_rounding: switched off" "a named correction is left out"
+has "correction tone_lut_rounding: applied" "the unnamed one is made"
+[ "$(words $T/orig.ko $P)" = 1 ] && ok "only the tone correction's instruction differs" || bad "$(words $T/orig.ko $P) words differ"
+run status
+has "^dovi_corrections=tone_lut_rounding$" "status lists only what was applied"
+
+# --- a corrected copy from an earlier run does not outlive its module or its switch
+reset; full $R/storage/.config/dovi.ko; devs ""
+run scan
+[ -f $P ] && ok "corrected" || bad "no corrected copy"
+: > $R/storage/.config/dovi.nopatch
+run scan
+[ -e $P ] && bad "the old corrected copy survived the switch" || ok "switching off removes the corrected copy"
+rm $R/storage/.config/dovi.nopatch $R/storage/.config/dovi.ko
+run scan
+[ -e $P ] && bad "a corrected copy with no module" || ok "no module, no corrected copy"
+
+# --- the copy is made from the module dovi-loader would load: the slot's own first
+reset; full $R/storage/.config/dovi.ko; mkdir -p $R/flash; good $R/flash/dovi_B.ko
+echo 'BOOT_IMAGE=kernel.img SYSTEM_IMAGE=SYSTEM_B quiet' > $R/proc/cmdline; devs ""
+run scan
+has "no function L2PQXLut" "the booted slot's module is the one examined"
+[ -e $P ] && bad "corrected the wrong module" || ok "no copy of the captured module while a slot module wins"
+echo 'BOOT_IMAGE=kernel.img SYSTEM_IMAGE=SYSTEM_A quiet' > $R/proc/cmdline
+run scan
+[ -f $P ] && ok "the other slot's module is not considered" || bad "no corrected copy on slot A"
+
 echo
 [ $FAILS = 0 ] && echo "all $N ok" || echo "$FAILS of $N FAILED"
 exit $([ $FAILS = 0 ] && echo 0 || echo 1)

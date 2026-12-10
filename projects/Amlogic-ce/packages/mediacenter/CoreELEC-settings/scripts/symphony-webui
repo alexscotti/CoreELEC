@@ -147,14 +147,17 @@ def dolby_vision():
     source: "usb" when it is the module the box captured from a stick, "system"
     when one is loaded from elsewhere, "" when none is. why: what is missing
     when nothing is loaded ("absent", a rejection reason, or "not loaded" when
-    a valid module is in place but the kernel does not have it)."""
+    a valid module is in place but the kernel does not have it). corrections:
+    the names of the corrections in the copy the kernel was given this boot
+    (symphony-dovi's PATCHES), [] when it loaded as supplied."""
     try:
         r = subprocess.run(DOVI_CMD, capture_output=True, text=True, timeout=10)
         kv = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
     except (OSError, subprocess.SubprocessError):
         kv = {}
     if not kv:
-        return {'loaded': False, 'module': '', 'kernel': '', 'source': '', 'why': 'unknown'}
+        return {'loaded': False, 'module': '', 'kernel': '', 'source': '', 'why': 'unknown',
+                'corrections': []}
     loaded = bool(kv.get('dovi_loaded'))
     captured = bool(kv.get('dovi'))
     why = ''
@@ -164,7 +167,9 @@ def dolby_vision():
             'module': kv.get('dovi_loaded') or kv.get('dovi_name', ''),
             'kernel': kv.get('dovi_kernel', ''),
             'source': ('usb' if captured else 'system') if loaded else '',
-            'why': why}
+            'why': why,
+            'corrections': [c for c in kv.get('dovi_corrections', '').split(',') if c]
+                           if loaded else []}
 
 
 def os_release():

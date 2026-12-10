@@ -40,6 +40,16 @@ this path at all (it gates only the modules it pulls out of Android):
 so a truncated download or the wrong file named dovi.ko is reported and
 skipped rather than insmod'd into the kernel on the next boot.
 
+Corrections. Amlogic's module has a few arithmetic slips (below, PATCHES).
+Every boot, once the module is in place, a corrected COPY is written to
+/run/symphony/dovi.ko, which is tmpfs, and dovi-loader tries that copy first.
+The module on /storage is never modified. A correction is made only where the
+function and the instructions it expects are found exactly; a module they do
+not match is loaded as it is, and the journal says which were applied.
+
+  /storage/.config/dovi.nopatch   empty: load the module uncorrected
+                                  or one correction name a line: leave those out
+
 A boot that ends with no module is not an error: the box runs normally and
 Dolby Vision material plays as HDR10, so nothing is put on screen. The
 journal says what was looked at and why anything was refused.
@@ -48,7 +58,7 @@ A boot that DOES load it says so once, briefly, through Kodi's own
 Notification builtin over the EventServer (`notify`, run after Kodi starts).
 That is the only thing either outcome puts on the TV.
 
-  symphony-dovi scan     the boot step (default)
+  symphony-dovi scan     the boot step (default): capture, then correct
   symphony-dovi notify   once Kodi is up: a brief toast when the module IS
                          loaded, run by symphony-dovi-notify.service
   symphony-dovi status   one line per fact
@@ -84,6 +94,13 @@ NOTIFIED = ROOT + '/run/symphony-dovi.notified'
 MIN_KERNEL = (5, 15, 137)
 
 DIRS = ('/SYMPHONY', '')
+
+# The corrected copy dovi-loader tries first, and what was done to make it.
+RUN_DIR = ROOT + '/run/symphony'
+PATCHED = RUN_DIR + '/dovi.ko'
+PATCH_REPORT = RUN_DIR + '/dovi.patches'
+NOPATCH = STORAGE + '/.config/dovi.nopatch'
+CMDLINE = ROOT + '/proc/cmdline'
 
 
 def candidates(mnt):
@@ -348,6 +365,196 @@ def install(src, info, blob):
     return 0
 
 
+# ------------------------------------------------------------ the corrections
+# Each correction names a function of the module and the AArch64 instructions
+# (little-endian words) it expects there:
+#   (old word, new word, how many times the old word must occur in the
+#    function, words that must immediately follow it, which occurrences to
+#    change: None = all)
+# It is made only when every expected word is found exactly that many times.
+PATCHES = {
+    # L2PQXLut interpolates with a slope table scaled 2^34 but shifts the
+    # product right by 62, so the interpolation term is always 0 and HLG run
+    # through the Dolby Vision engine gets a stepped tone curve.
+    # asr x8, x8, #62 -> #34.
+    'hlg_ootf': ('L2PQXLut', [
+        (0x937efd08, 0x9362fd08, 1, (0x0b080128,), None),
+    ]),
+    # A tone curve node is (v*4 + 0x2000) >> 16: 1/8 of a step of rounding
+    # where 1/2 is meant, so the curve sits a third of a 12-bit code low.
+    # add w12, w12, #0x2, lsl #12 -> #0x8, lsl #12.
+    'tone_lut_rounding': ('CreateToneCurve', [
+        (0x1140098c, 0x1140218c, 1, (0x12103d8d, 0x53107d8c), None),
+    ]),
+    # The saturation tables are value >> 14 with 0x800 or 2 added first; half
+    # a step is 0x2000. add w8, w0, #0x800 / #0x2 -> #0x2, lsl #12. Each
+    # constant occurs in three branches of the function; only the one every
+    # source takes is changed.
+    'sat_lut_rounding': ('CreateToneCurve', [
+        (0x11200008, 0x11400808, 3, (), (0, 1)),
+        (0x11000808, 0x11400808, 3, (), (0,)),
+    ]),
+}
+
+
+def functions(blob):
+    """name -> (file offset, size) of the functions in a relocatable module's
+    symbol table. {} when there is none (a stripped module cannot be matched
+    and is left alone)."""
+    out = {}
+    try:
+        e_shoff, = struct.unpack_from('<Q', blob, 40)
+        e_shentsize, e_shnum, _ = struct.unpack_from('<HHH', blob, 58)
+        sh = [struct.unpack_from('<IIQQQQIIQQ', blob, e_shoff + i * e_shentsize)
+              for i in range(e_shnum)]
+        for s in sh:
+            if s[1] != 2 or s[6] >= e_shnum:        # SHT_SYMTAB and its string table
+                continue
+            stroff, strsize = sh[s[6]][4], sh[s[6]][5]
+            for i in range(s[5] // 24):
+                name, info, _, shndx, value, size = struct.unpack_from(
+                    '<IBBHQQ', blob, s[4] + i * 24)
+                if info & 0xf != 2 or not 0 < shndx < e_shnum or not size or name >= strsize:
+                    continue
+                end = blob.find(b'\0', stroff + name)
+                start = sh[shndx][4] + value
+                if end < 0 or start + size > len(blob):
+                    continue
+                out.setdefault(blob[stroff + name:end].decode('latin1'), (start, size))
+    except (struct.error, IndexError):
+        return {}
+    return out
+
+
+def apply_patches(blob, leave_out=()):
+    """(corrected bytes, {name: None when applied, else why not})."""
+    out = bytearray(blob)
+    funcs = functions(blob)
+    report = {}
+    for name in sorted(PATCHES):
+        func, edits = PATCHES[name]
+        if name in leave_out:
+            report[name] = 'switched off in %s' % NOPATCH
+            continue
+        if func not in funcs:
+            report[name] = 'no function %s in this module' % func
+            continue
+        start, size = funcs[func]
+        words = struct.unpack_from('<%dI' % (size // 4), blob, start)
+        sites, why = [], None
+        for old, new, count, after, which in edits:
+            hits = [i for i, w in enumerate(words)
+                    if w == old and tuple(words[i + 1:i + 1 + len(after)]) == tuple(after)]
+            if len(hits) != count:
+                why = '%s: expected %08x %d time(s), found %d' % (func, old, count, len(hits))
+                break
+            sites += [(i, new) for n, i in enumerate(hits) if which is None or n in which]
+        if why:
+            report[name] = why
+            continue
+        for i, new in sites:
+            struct.pack_into('<I', out, start + i * 4, new)
+        report[name] = None
+    return bytes(out), report
+
+
+def loader_module():
+    """The module dovi-loader would insmod: the first that exists of the
+    booted slot's own, the captured one, and its two older places."""
+    slot = ''
+    try:
+        with open(CMDLINE) as f:
+            for a in f.read().split():
+                if a.startswith('SYSTEM_IMAGE=') and a[:-1].endswith('SYSTEM_') and a[-1] in 'AB':
+                    slot = ROOT + '/flash/dovi_%s.ko' % a[-1]
+    except OSError:
+        pass
+    for path in (slot, TARGET, ROOT + '/flash/dovi.ko', STORAGE + '/dovi.ko'):
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def left_out():
+    """None: correct everything. 'all': correct nothing. Else the names to leave out."""
+    try:
+        with open(NOPATCH) as f:
+            names = set(x.strip() for x in f.read().split() if x.strip())
+    except OSError:
+        return None
+    return names or 'all'
+
+
+def write_atomic(path, data):
+    tmp = path + '.new'
+    with open(tmp, 'wb') as f:
+        f.write(data)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def correct():
+    """Write the corrected copy for dovi-loader, or make sure there is none.
+    Never fatal: whatever goes wrong here, the loader still finds the module
+    the user supplied."""
+    for stale in (PATCHED, PATCH_REPORT):
+        try:
+            os.unlink(stale)
+        except OSError:
+            pass
+    src = loader_module()
+    if not src:
+        return
+    info, why = check(src)
+    if not info:
+        log('%s is not correctable (%s)' % (src, why))
+        return
+    off = left_out()
+    lines = ['source=%s' % src]
+    try:
+        os.makedirs(RUN_DIR, exist_ok=True)
+        if off == 'all':
+            log('%s exists and is empty: loading %s uncorrected' % (NOPATCH, src))
+            lines += ['%s=switched off in %s' % (n, NOPATCH) for n in sorted(PATCHES)]
+        else:
+            with open(src, 'rb') as f:
+                blob = f.read()
+            out, report = apply_patches(blob, off or ())
+            for name in sorted(report):
+                log('correction %s: %s' % (name, report[name] or 'applied'))
+                lines.append('%s=%s' % (name, report[name] or 'applied'))
+            if any(r is None for r in report.values()):
+                write_atomic(PATCHED, out)
+                log('corrected copy of %s -> %s' % (src, PATCHED))
+        write_atomic(PATCH_REPORT, ('\n'.join(lines) + '\n').encode())
+    except OSError as e:
+        log('cannot write the corrected copy: %s; the module loads as it is' % e)
+        try:
+            os.unlink(PATCHED)
+        except OSError:
+            pass
+
+
+def corrections():
+    """The last boot step's report: (applied names, {name: why not})."""
+    applied, skipped = [], {}
+    try:
+        with open(PATCH_REPORT) as f:
+            for line in f:
+                k, sep, v = line.rstrip('\n').partition('=')
+                if not sep or k == 'source':
+                    continue
+                if v == 'applied':
+                    applied.append(k)
+                else:
+                    skipped[k] = v
+    except OSError:
+        pass
+    if not os.path.isfile(PATCHED):
+        return [], dict(skipped, **{k: 'no corrected copy' for k in applied})
+    return applied, skipped
+
+
 def scan():
     info, why = check(TARGET)
     if info:
@@ -474,13 +681,27 @@ def status():
                               if info else ''))
     # The kernel's view: what actually loaded this boot, wherever it came from.
     print('dovi_loaded=%s' % (loaded() or ''))
+    # The corrections in the copy dovi-loader was given this boot.
+    applied, skipped = corrections()
+    print('dovi_corrections=%s' % ','.join(applied))
+    print('dovi_uncorrected=%s' % '; '.join('%s: %s' % kv for kv in sorted(skipped.items())))
     return 0
 
 
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else 'scan'
     if cmd == 'scan':
-        return scan()
+        rc = scan()
+        try:
+            correct()
+        except Exception as e:              # never let a correction stop the boot
+            log('correcting the module failed: %s' % e)
+            for path in (PATCHED, PATCH_REPORT):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+        return rc
     if cmd == 'notify':
         return notify()
     if cmd == 'status':

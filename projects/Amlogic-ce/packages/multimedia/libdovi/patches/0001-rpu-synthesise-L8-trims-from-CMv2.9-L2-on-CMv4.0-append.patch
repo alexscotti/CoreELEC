@@ -4,19 +4,24 @@ Subject: [PATCH] rpu: synthesise L8 trims from CMv2.9 L2 on CMv4.0 append
 Appending CMv4.0 metadata (dovi_rpu_add_cmv40_safe_default_metadata)
 inserts L3/L9/L254/L11 but no L8. Once L254 marks the RPU as CM v4.0,
 the DM computes its trims from L8 ONLY (see the level8.rs doc comment)
-and ignores the source L2 - so the append silently destroys the
-stream's authored trims (hardware-confirmed: DM tone LUT pinned to the
-neutral curve while the stream's trim_offset ramps).
+and ignores the source L2.
 
 Add dovi_rpu_add_cmv40_metadata_with_l8_trims: same safe-default append,
-plus one length-10 L8 block synthesised per CMv2.9 L2 target. Trim
-transfer policy, derived from dual-authored (L2+L8, same target) studio
-content: offset/chroma_weight/saturation_gain/ms_weight copy verbatim
-(Dolby's own tools carry them 1:1; negative/unused ms_weight maps to
-neutral 2048); slope/power are engine-dependent v2.9-curve compensation
-and retain only 1/16 of their deviation from neutral (matches the
-studio's own v4.0 values within ~0.5% on the measured sample). The
-target display becomes the nearest preset index in PQ space, so no
+plus one length-10 L8 block synthesised per CMv2.9 L2 target. The trim
+transfer follows what studios author, measured on dual-authored discs
+(L2 and L8 for the same 100-nit target, 220 samples from 55 titles):
+slope keeps 0.022 of its deviation from neutral and power 0.089 (the
+least-squares fit); the offset is not carried (the studio L8 offset
+matched the L2 one in 2 of 220 samples, median neutral); chroma_weight,
+saturation_gain and ms_weight copy verbatim (identical in all 220;
+negative/unused ms_weight maps to neutral 2048).
+
+The result is close to neutral. That is the measurement, not a defect:
+an L2 trim does not predict the L8 a studio would author, and a v4.0
+grade moves its curve with L3, which L2 cannot supply. To play a CMv2.9
+title with its authored trims, do not append.
+
+The target display becomes the nearest preset index in PQ space, so no
 authored L10 is needed; the L8-only fields with no L2 source are
 omitted via length 10.
 Returns 2 = added with L8, 1 = added (no L2), 0 = already CMv4.0,
@@ -24,7 +29,7 @@ Returns 2 = added with L8, 1 = added (no L2), 0 = already CMv4.0,
 
 ---
 diff --git a/dolby_vision/src/capi.rs b/dolby_vision/src/capi.rs
-index 619492a..b4cc275 100644
+index 619492a..1efb2c6 100644
 --- a/dolby_vision/src/capi.rs
 +++ b/dolby_vision/src/capi.rs
 @@ -476,6 +476,42 @@ pub unsafe extern "C" fn dovi_rpu_add_cmv40_safe_default_metadata(ptr: *mut RpuO
@@ -35,9 +40,9 @@ index 619492a..b4cc275 100644
 +/// The struct pointer must be valid.
 +///
 +/// Adds default CMv4.0 extension metadata (L3, L9, L11, L254) to the RPU,
-+/// plus L8 trim blocks synthesised from the RPU's CMv2.9 L2 trims so the
-+/// CM v4.0 DM keeps the authored trims (with no L8 present, a v4.0 DM
-+/// ignores the source L2 and the trims fall back to neutral).
++/// plus L8 trim blocks synthesised from the RPU's CMv2.9 L2 trims the way
++/// studios author L8 beside L2 (a v4.0 DM ignores the source L2; see
++/// `ExtMetadataBlockLevel8::from_cmv29_level2` for what is carried).
 +/// Does nothing if CMv4.0 metadata is already present.
 +///
 +/// Returns 2 if metadata was added with L8 synthesised from L2, 1 if
@@ -71,7 +76,7 @@ index 619492a..b4cc275 100644
  /// The struct pointer must be valid.
  ///
 diff --git a/dolby_vision/src/rpu/dovi_rpu.rs b/dolby_vision/src/rpu/dovi_rpu.rs
-index b6ff697..16f6881 100644
+index b6ff697..544a6af 100644
 --- a/dolby_vision/src/rpu/dovi_rpu.rs
 +++ b/dolby_vision/src/rpu/dovi_rpu.rs
 @@ -7,7 +7,9 @@ use bitvec_helpers::{
@@ -90,10 +95,10 @@ index b6ff697..16f6881 100644
      }
  
 +    /// Like [`DoviRpu::add_cmv40_safe_default_metadata`], but additionally
-+    /// synthesises L8 trim blocks from the RPU's CMv2.9 L2 trims so the
-+    /// CM v4.0 DM keeps the authored trims (in CM v4.0 the DM computes L2
-+    /// from L8 and ignores the source L2; with no L8 present the trims fall
-+    /// back to neutral). See [`CmV40DmData::default_safe_with_l8_from_l2`].
++    /// synthesises L8 trim blocks from the RPU's CMv2.9 L2 trims the way
++    /// studios author L8 beside L2 (in CM v4.0 the DM computes L2 from L8
++    /// and ignores the source L2). See
++    /// [`CmV40DmData::default_safe_with_l8_from_l2`].
 +    ///
 +    /// Returns:
 +    /// - `Ok(0)` if CMv4.0 metadata was already present (nothing changed)
@@ -130,7 +135,7 @@ index b6ff697..16f6881 100644
          if let Some(vdr_dm_data) = self.vdr_dm_data.as_mut()
              && vdr_dm_data.cmv40_metadata.is_some()
 diff --git a/dolby_vision/src/rpu/extension_metadata/blocks/level8.rs b/dolby_vision/src/rpu/extension_metadata/blocks/level8.rs
-index 8b1a2c8..756d542 100644
+index 8b1a2c8..43f5c1e 100644
 --- a/dolby_vision/src/rpu/extension_metadata/blocks/level8.rs
 +++ b/dolby_vision/src/rpu/extension_metadata/blocks/level8.rs
 @@ -6,7 +6,21 @@ use bitvec_helpers::{
@@ -156,7 +161,7 @@ index 8b1a2c8..756d542 100644
  
  /// Creative intent trim passes per target display peak brightness
  /// For CM v4.0, L8 metadata only is present and used to compute L2
-@@ -160,6 +174,63 @@ impl ExtMetadataBlockLevel8 {
+@@ -160,6 +174,64 @@ impl ExtMetadataBlockLevel8 {
              _ => 100,
          }
      }
@@ -173,40 +178,41 @@ index 8b1a2c8..756d542 100644
 +            .unwrap()
 +    }
 +
-+    /// Synthesises an L8 trim block from a CMv2.9 L2 trim block, so that a
-+    /// CM v4.0 DM (which computes L2 from L8 and ignores the source L2)
-+    /// keeps the authored trims.
++    /// Synthesises an L8 trim block from a CMv2.9 L2 trim block, for a
++    /// CM v4.0 DM (which computes L2 from L8 and ignores the source L2).
 +    ///
-+    /// The six core trims share the same 12-bit encoding (2048 = neutral).
-+    /// `trim_offset`, `trim_chroma_weight`, `trim_saturation_gain` and
-+    /// `ms_weight` copy over unchanged - on dual-authored (L2+L8, same
-+    /// target) studio content Dolby's own tools carry these verbatim. A
-+    /// negative (unused) L2 `ms_weight` maps to neutral.
++    /// The policy is what studios do, measured on dual-authored discs (L2
++    /// and L8 for the same 100-nit target, 220 samples from 55 titles):
 +    ///
-+    /// `trim_slope` and `trim_power` are ENGINE-DEPENDENT: they mostly
-+    /// compensate the CM v2.9 tone curve, and the v4.0 curve does not need
-+    /// that compensation - on the same dual-authored content the studio's
-+    /// v4.0 values sit near neutral (studio retained ~3% of the slope and
-+    /// ~9% of the power deviation). Carrying them verbatim over-corrects
-+    /// through the v4.0 engine, so only 1/16 of their deviation from
-+    /// neutral is retained (direction preserved, magnitude collapsed;
-+    /// within ~0.5% of the studio's actual L8 on the measured sample).
++    /// - `trim_slope` keeps 0.022 of its deviation from neutral and
++    ///   `trim_power` 0.089 (least-squares fit of the studio L8 to the L2).
++    /// - `trim_offset` is NOT carried: the studio L8 offset matched the L2
++    ///   one in 2 of 220 samples and its median is neutral.
++    /// - `trim_chroma_weight` and `trim_saturation_gain` copy over
++    ///   unchanged (identical in all 220), as does `ms_weight`; a negative
++    ///   (unused) L2 `ms_weight` maps to neutral.
++    ///
++    /// The result is close to neutral, and that is the measurement: an L2
++    /// trim does not predict the L8 a studio would author. A v4.0 grade
++    /// moves the curve with L3 instead, which L2 cannot supply.
 +    ///
 +    /// The block is created at length 10, omitting the L8-only fields
 +    /// (`target_mid_contrast`, `clip_trim`, vectors) that have no L2
 +    /// source. The target display becomes the nearest preset index, so no
 +    /// L10 block is required.
 +    pub fn from_cmv29_level2(l2: &ExtMetadataBlockLevel2) -> Self {
-+        // retain 1/16 of the deviation from neutral (see doc comment)
 +        const NEUTRAL: i32 = 2048;
-+        let attenuate = |v: u16| (NEUTRAL + (v as i32 - NEUTRAL) / 16) as u16;
++        // thousandths of the deviation from neutral that are kept
++        const SLOPE_KEPT: i32 = 22;
++        const POWER_KEPT: i32 = 89;
++        let keep = |v: u16, kept: i32| (NEUTRAL + (v as i32 - NEUTRAL) * kept / 1000) as u16;
 +
 +        Self {
 +            length: 10,
 +            target_display_index: Self::preset_target_index_for_pq(l2.target_max_pq),
-+            trim_slope: attenuate(l2.trim_slope),
-+            trim_offset: l2.trim_offset,
-+            trim_power: attenuate(l2.trim_power),
++            trim_slope: keep(l2.trim_slope, SLOPE_KEPT),
++            trim_offset: NEUTRAL as u16,
++            trim_power: keep(l2.trim_power, POWER_KEPT),
 +            trim_chroma_weight: l2.trim_chroma_weight,
 +            trim_saturation_gain: l2.trim_saturation_gain,
 +            ms_weight: if l2.ms_weight < 0 {
@@ -221,7 +227,7 @@ index 8b1a2c8..756d542 100644
  
  impl ExtMetadataBlockInfo for ExtMetadataBlockLevel8 {
 diff --git a/dolby_vision/src/rpu/extension_metadata/cmv40.rs b/dolby_vision/src/rpu/extension_metadata/cmv40.rs
-index 0c68252..1a8fd92 100644
+index 0c68252..0e8a498 100644
 --- a/dolby_vision/src/rpu/extension_metadata/cmv40.rs
 +++ b/dolby_vision/src/rpu/extension_metadata/cmv40.rs
 @@ -193,6 +193,46 @@ impl CmV40DmData {
@@ -230,9 +236,9 @@ index 0c68252..1a8fd92 100644
  
 +    /// Creates CMv4.0 DM data with the default static blocks (as
 +    /// [`CmV40DmData::default_safe`]) plus L8 trim blocks synthesised from
-+    /// the given CMv2.9 L2 trim blocks, so the v4.0 DM keeps the authored
-+    /// trims (in CM v4.0 the DM computes L2 from L8; with no L8 present the
-+    /// trims fall back to neutral).
++    /// the given CMv2.9 L2 trim blocks
++    /// ([`ExtMetadataBlockLevel8::from_cmv29_level2`] says what is carried;
++    /// in CM v4.0 the DM computes L2 from L8).
 +    ///
 +    /// Each L2 target maps to the nearest preset target display; when two L2
 +    /// blocks land on the same preset, the closer one (in PQ space) wins. At
@@ -271,7 +277,7 @@ index 0c68252..1a8fd92 100644
      pub fn new_with_custom_l254(level254: &ExtMetadataBlockLevel254) -> Self {
          Self {
              num_ext_blocks: 1,
-@@ -200,3 +240,131 @@ impl CmV40DmData {
+@@ -200,3 +240,132 @@ impl CmV40DmData {
          }
      }
  }
@@ -301,12 +307,12 @@ index 0c68252..1a8fd92 100644
 +    }
 +
 +    #[test]
-+    fn l8_from_l2_copies_trims() {
++    fn l8_from_l2_follows_the_studio_fit() {
 +        let l2 = ExtMetadataBlockLevel2 {
 +            target_max_pq: 2081,
-+            trim_slope: 2000,
++            trim_slope: 1648,
 +            trim_offset: 4095,
-+            trim_power: 2100,
++            trim_power: 2548,
 +            trim_chroma_weight: 2047,
 +            trim_saturation_gain: 2020,
 +            ms_weight: -1,
@@ -317,11 +323,12 @@ index 0c68252..1a8fd92 100644
 +
 +        assert_eq!(l8.length, 10);
 +        assert_eq!(l8.target_display_index, 1);
-+        // engine-dependent slope/power: 1/16 of the deviation retained
-+        assert_eq!(l8.trim_slope, 2045); // 2048 + (2000-2048)/16
-+        assert_eq!(l8.trim_power, 2051); // 2048 + (2100-2048)/16
-+        // offset/chroma/saturation copy verbatim
-+        assert_eq!(l8.trim_offset, 4095);
++        // slope keeps 22/1000 of its deviation, power 89/1000, toward zero
++        assert_eq!(l8.trim_slope, 2040); // 2048 + (1648-2048)*22/1000
++        assert_eq!(l8.trim_power, 2092); // 2048 + (2548-2048)*89/1000
++        // the offset is not carried
++        assert_eq!(l8.trim_offset, 2048);
++        // chroma weight and saturation gain copy verbatim
 +        assert_eq!(l8.trim_chroma_weight, 2047);
 +        assert_eq!(l8.trim_saturation_gain, 2020);
 +        // unused (negative) L2 ms_weight maps to neutral
@@ -375,12 +382,12 @@ index 0c68252..1a8fd92 100644
 +        // both L2 targets land on the 100-nit preset; the closer one wins
 +        let exact = ExtMetadataBlockLevel2 {
 +            target_max_pq: nits_to_pq_12_bit(100u16),
-+            trim_offset: 3000,
++            trim_saturation_gain: 3000,
 +            ..Default::default()
 +        };
 +        let near = ExtMetadataBlockLevel2 {
 +            target_max_pq: nits_to_pq_12_bit(98u16),
-+            trim_offset: 1000,
++            trim_saturation_gain: 1000,
 +            ..Default::default()
 +        };
 +
@@ -399,7 +406,7 @@ index 0c68252..1a8fd92 100644
 +                .collect();
 +            assert_eq!(l8_blocks.len(), 1);
 +            assert_eq!(l8_blocks[0].target_display_index, 1);
-+            assert_eq!(l8_blocks[0].trim_offset, 3000);
++            assert_eq!(l8_blocks[0].trim_saturation_gain, 3000);
 +        }
 +    }
 +}

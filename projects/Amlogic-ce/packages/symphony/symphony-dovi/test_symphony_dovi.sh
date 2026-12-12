@@ -269,18 +269,25 @@ L2PQ = [NOP, 0x937efd08, 0x0b080128, NOP]
 CTC = [NOP, 0x11200008, NOP, 0x11000808, NOP, 0x11200008, 0x11000808, 0x11200008, 0x11000808,
        NOP, 0x1140098c, 0x12103d8d, 0x53107d8c, NOP]
 
-def mod(path, variant):
+def mod(path, variant, declared=None):
     ctc = list(CTC)
+    l2pq = list(L2PQ)
+    if variant == 'fixed':                  # the corrected instructions already in place
+        l2pq[1] = 0x9362fd08
+        ctc = [NOP, 0x11400808, NOP, 0x11400808, NOP, 0x11400808, 0x11000808, 0x11400808, 0x11000808,
+               NOP, 0x1140218c, 0x12103d8d, 0x53107d8c, NOP]
     if variant == 'context':
         ctc[11] = NOP                       # not the instruction that must follow
     if variant == 'count':
         ctc += [0x11200008]                 # a fourth occurrence
-    text = struct.pack('<%dI' % (len(L2PQ) + len(ctc)), *(L2PQ + ctc))
+    text = struct.pack('<%dI' % (len(l2pq) + len(ctc)), *(l2pq + ctc))
     info = b''.join(b'%s\0' % s.encode() for s in (
         'name=dovi_gen_5_15_2026', 'description=Amlogic Dolby Vision Driver', 'license=AML',
-        'vermagic=5.15.170-android14-11-g7f9c2d1e4b68-dirty SMP preempt mod_unload modversions aarch64'))
+        'vermagic=5.15.170-android14-11-g7f9c2d1e4b68-dirty SMP preempt mod_unload modversions aarch64')
+        + (('dovi_corrections=' + declared,) if declared is not None else ()))
     names = b'\0.modinfo\0.shstrtab\0.text\0.symtab\0.strtab\0'
     strtab = b'\0L2PQXLut\0CreateToneCurve\0'
+    info += b'\0' * (-(len(info) + len(names)) % 4)   # .text stays word-aligned in the file: words() compares by word
     funcs = [] if variant == 'stripped' else [(1, 0, len(L2PQ) * 4), (10, len(L2PQ) * 4, len(ctc) * 4)]
     symtab = bytes(24) + b''.join(struct.pack('<IBBHQQ', n, 0x12, 0, 3, v, sz) for n, v, sz in funcs)
     shnum = 6
@@ -302,7 +309,7 @@ def mod(path, variant):
              + sh(b'.strtab', 3, offs[4], len(strtab)))
     open(path, 'wb').write(bytes(eh) + shdrs + info + names + text + symtab + strtab)
 
-mod(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else '')
+mod(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else '', sys.argv[3] if len(sys.argv) > 3 else None)
 PY
 full() { python3 $T/mkfull.py "$@"; }
 # how many 4-byte words differ between two files of the same size
@@ -405,6 +412,44 @@ has "no function L2PQXLut" "the booted slot's module is the one examined"
 echo 'BOOT_IMAGE=kernel.img SYSTEM_IMAGE=SYSTEM_A quiet' > $R/proc/cmdline
 run scan
 [ -f $P ] && ok "the other slot's module is not considered" || bad "no corrected copy on slot A"
+
+# --- a module that says it already carries corrections
+reset; full $R/storage/.config/dovi.ko fixed 'hlg_ootf,sat_lut_rounding,tone_lut_rounding'; devs ""
+run scan
+has "correction hlg_ootf: built in" "a declared correction is logged as built in"
+no "expected" "nothing is looked for in a module that declares all three"
+[ -e $P ] && bad "a corrected copy of a module with everything built in" || ok "no corrected copy: the module loads as it is"
+run status
+has "^dovi_corrections=hlg_ootf,sat_lut_rounding,tone_lut_rounding$" "status counts the built-in corrections"
+has "^dovi_built_in=hlg_ootf,sat_lut_rounding,tone_lut_rounding$" "and says they are the module's own"
+has "^dovi_uncorrected=$" "nothing is reported as uncorrected"
+
+# declared, though the instructions the correction looks for are there: left alone
+reset; full $R/storage/.config/dovi.ko '' 'hlg_ootf'; cp $R/storage/.config/dovi.ko $T/orig.ko; devs ""
+run scan
+[ "$(words $T/orig.ko $P)" = 4 ] && ok "a declared correction's site is not touched; the other two are made" || bad "$(words $T/orig.ko $P) words differ"
+run status
+has "^dovi_corrections=hlg_ootf,sat_lut_rounding,tone_lut_rounding$" "status lists built-in and applied together"
+has "^dovi_built_in=hlg_ootf$" "only the declared one is the module's own"
+
+# the switch does not undo what is in the module
+reset; full $R/storage/.config/dovi.ko '' 'hlg_ootf tone_lut_rounding'; : > $R/storage/.config/dovi.nopatch; devs ""
+run scan
+[ -e $P ] && bad "a corrected copy with dovi.nopatch" || ok "no corrected copy with dovi.nopatch and built-in corrections"
+run status
+has "^dovi_corrections=hlg_ootf,tone_lut_rounding$" "built-in corrections stay in force with dovi.nopatch"
+has "sat_lut_rounding: switched off" "the one that is not built in is switched off"
+
+# a name this script does not know, and an undeclared module's status line
+reset; full $R/storage/.config/dovi.ko fixed 'hlg_ootf, other_fix'; devs ""
+run scan
+has "correction other_fix: built in" "an unknown declared name is reported, not refused"
+run status
+has "^dovi_built_in=hlg_ootf,other_fix$" "status lists it"
+has "tone_lut_rounding: CreateToneCurve: expected" "an undeclared correction is still looked for"
+reset; full $R/storage/.config/dovi.ko; devs ""
+run scan; run status
+has "^dovi_built_in=$" "a module that declares nothing has none built in"
 
 echo
 [ $FAILS = 0 ] && echo "all $N ok" || echo "$FAILS of $N FAILED"

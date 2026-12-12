@@ -47,6 +47,10 @@ The module on /storage is never modified. A correction is made only where the
 function and the instructions it expects are found exactly; a module they do
 not match is loaded as it is, and the journal says which were applied.
 
+A module can say that it already carries a correction: its .modinfo field
+`dovi_corrections=` lists their names (commas or spaces). Those are reported
+as built in and are not looked for, so its code is left exactly as it is.
+
   /storage/.config/dovi.nopatch   empty: load the module uncorrected
                                   or one correction name a line: leave those out
 
@@ -426,13 +430,25 @@ def functions(blob):
     return out
 
 
-def apply_patches(blob, leave_out=()):
-    """(corrected bytes, {name: None when applied, else why not})."""
+BUILT_IN = 'built in'
+
+
+def built_in(info):
+    """The corrections a module's .modinfo says it already carries."""
+    return set((info or {}).get('dovi_corrections', '').replace(',', ' ').split())
+
+
+def apply_patches(blob, leave_out=(), built=()):
+    """(corrected bytes, {name: None when applied, else why not}). A correction
+    named in `built` is the module's own: reported as BUILT_IN, never looked for."""
     out = bytearray(blob)
     funcs = functions(blob)
     report = {}
     for name in sorted(PATCHES):
         func, edits = PATCHES[name]
+        if name in built:
+            report[name] = BUILT_IN
+            continue
         if name in leave_out:
             report[name] = 'switched off in %s' % NOPATCH
             continue
@@ -510,16 +526,21 @@ def correct():
         log('%s is not correctable (%s)' % (src, why))
         return
     off = left_out()
+    built = built_in(info)
     lines = ['source=%s' % src]
     try:
         os.makedirs(RUN_DIR, exist_ok=True)
+        for name in sorted(built - set(PATCHES)):       # one this script does not know
+            log('correction %s: %s' % (name, BUILT_IN))
+            lines.append('%s=%s' % (name, BUILT_IN))
         if off == 'all':
             log('%s exists and is empty: loading %s uncorrected' % (NOPATCH, src))
-            lines += ['%s=switched off in %s' % (n, NOPATCH) for n in sorted(PATCHES)]
+            lines += ['%s=%s' % (n, BUILT_IN if n in built else 'switched off in %s' % NOPATCH)
+                      for n in sorted(PATCHES)]
         else:
             with open(src, 'rb') as f:
                 blob = f.read()
-            out, report = apply_patches(blob, off or ())
+            out, report = apply_patches(blob, off or (), built)
             for name in sorted(report):
                 log('correction %s: %s' % (name, report[name] or 'applied'))
                 lines.append('%s=%s' % (name, report[name] or 'applied'))
@@ -536,8 +557,10 @@ def correct():
 
 
 def corrections():
-    """The last boot step's report: (applied names, {name: why not})."""
-    applied, skipped = [], {}
+    """The last boot step's report: (names in force, {name: why not}, the names
+    among the first that are the module's own). One made here is in force only
+    while the corrected copy exists; a built-in one needs no copy."""
+    applied, built, skipped = [], [], {}
     try:
         with open(PATCH_REPORT) as f:
             for line in f:
@@ -546,13 +569,16 @@ def corrections():
                     continue
                 if v == 'applied':
                     applied.append(k)
+                elif v == BUILT_IN:
+                    built.append(k)
                 else:
                     skipped[k] = v
     except OSError:
         pass
     if not os.path.isfile(PATCHED):
-        return [], dict(skipped, **{k: 'no corrected copy' for k in applied})
-    return applied, skipped
+        skipped = dict(skipped, **{k: 'no corrected copy' for k in applied})
+        applied = []
+    return sorted(applied + built), skipped, sorted(built)
 
 
 def scan():
@@ -682,8 +708,9 @@ def status():
     # The kernel's view: what actually loaded this boot, wherever it came from.
     print('dovi_loaded=%s' % (loaded() or ''))
     # The corrections in the copy dovi-loader was given this boot.
-    applied, skipped = corrections()
+    applied, skipped, built = corrections()
     print('dovi_corrections=%s' % ','.join(applied))
+    print('dovi_built_in=%s' % ','.join(built))
     print('dovi_uncorrected=%s' % '; '.join('%s: %s' % kv for kv in sorted(skipped.items())))
     return 0
 

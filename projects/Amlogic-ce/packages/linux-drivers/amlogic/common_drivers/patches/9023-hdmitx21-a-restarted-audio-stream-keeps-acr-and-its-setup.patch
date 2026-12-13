@@ -1,0 +1,115 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: hdmitx21: a restarted audio stream keeps ACR and its setup
+
+A burst of chapter skips on a DTS-HD MA title (about 20, 1.5 s apart) left
+a Marantz AVR silent: it read "2-channel" and played nothing while the
+HDFury between them still read HBR bitstream on both sides and the AM9 Pro
+kept sending (aud_mute 0, CT_DTS_HD set). Only power-cycling the AVR (an
+HPD replug, so a fresh audio setup) brought the sound back. Seen three
+times out of three at Staten.
+
+Every skip restarts the ALSA stream. The prepare muted the samples and
+switched ACR off; the notify that follows carried the same format and
+still reset the audio input path, rewrote N, the I2S map, the channel
+status and the audio InfoFrame, sometimes three times within 24 ms.
+
+Now ACR stays on through a prepare (N depends only on the sample rate and
+the TMDS clock, and a changed rate still rewrites it), and a notify whose
+format, channel status and video timing match what the last full setup
+put on the wire - with the audio and ACR still enabled - only realigns the
+sample FIFO and unmutes. Anything else takes the full setup as before.
+
+--- a/drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c
++++ b/drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c
+@@ -1966,9 +1966,41 @@
+ 	mutex_unlock(&aud_mutex);
+ }
+ 
++/*
++ * What the last full audio setup put on the wire, and the video timing its
++ * ACR N was computed for. A stream restart (ALSA prepare: a seek, a chapter
++ * skip) notifies the same format again, and reprogrammed it all - ACR,
++ * channel status, the audio InfoFrame - every time. A burst of chapter skips
++ * so reprogrammed left a Marantz AVR silent on DTS-HD until power-cycled;
++ * an unchanged format now only realigns the sample FIFO.
++ */
++static bool aud_on_wire;
++static struct aud_para aud_wire;
++static u32 aud_wire_pixel_freq, aud_wire_frl;
++static int aud_wire_cs, aud_wire_cd;
++
++static bool aud_same_on_wire(struct hdmitx_dev *hdev, struct aud_para *p)
++{
++	struct hdmi_format_para *f = &hdev->tx_comm.fmt_para;
++
++	return aud_on_wire &&
++		p->type == aud_wire.type && p->rate == aud_wire.rate &&
++		p->size == aud_wire.size && p->chs == aud_wire.chs &&
++		p->aud_src_if == aud_wire.aud_src_if &&
++		p->aud_output_i2s_ch == aud_wire.aud_output_i2s_ch &&
++		p->chmap_layout == aud_wire.chmap_layout &&
++		!memcmp(p->status, aud_wire.status, sizeof(p->status)) &&
++		f->timing.pixel_freq == aud_wire_pixel_freq &&
++		f->cs == aud_wire_cs && f->cd == aud_wire_cd &&
++		hdev->frl_rate == aud_wire_frl &&
++		hdmitx21_rd_reg(AUD_EN_IVCTX) == 0x03 &&
++		(hdmitx21_rd_reg(ACR_CTRL_IVCTX) & 0x02);
++}
++
+ struct aud_para hdmi21aud_config_data;
+ static int hdmitx_set_audmode(struct hdmitx_hw_common *tx_hw, struct aud_para *audio_param)
+ {
++	struct hdmitx_dev *aud_hdev = get_hdmitx21_device();
+ 	u32 data32;
+ 	bool hbr_audio = false;
+ 	u8 div_n = 1;
+@@ -1981,6 +2013,17 @@
+ 	aud_output_i2s_ch = audio_param->aud_output_i2s_ch;
+ 	HDMITX_INFO("set audio\n");
+ 	mutex_lock(&aud_mutex);
++	if (aud_hdev && aud_same_on_wire(aud_hdev, audio_param)) {
++		/* the restarted stream: realign the sample FIFO, keep the rest */
++		hdmitx21_set_reg_bits(AIP_RST_IVCTX, 1, 0, 1);
++		if (audio_param->fifo_rst)
++			hdmitx_hw_cntl_misc(tx_hw, MISC_AUDIO_RESET, 1);
++		hdmitx21_set_reg_bits(AIP_RST_IVCTX, 0, 0, 1);
++		mutex_unlock(&aud_mutex);
++		HDMITX_INFO("WIRE: audio unchanged: ACR, channel status and InfoFrame kept\n");
++		audio_mute_op(audio_param->aud_output_en);
++		return 0;
++	}
+ 	memcpy(&hdmi21aud_config_data, audio_param, sizeof(struct aud_para));
+ 	hdmitx21_set_reg_bits(AIP_RST_IVCTX, 1, 0, 1);
+ 	if (audio_param->type == CT_MAT || audio_param->type == CT_DTS_HD_MA) {
+@@ -2138,6 +2181,14 @@
+ 	if (audio_param->fifo_rst)
+ 		hdmitx_hw_cntl_misc(tx_hw, MISC_AUDIO_RESET, 1);
+ 	hdmitx21_set_reg_bits(AIP_RST_IVCTX, 0, 0, 1);
++	if (aud_hdev) {
++		memcpy(&aud_wire, audio_param, sizeof(aud_wire));
++		aud_wire_pixel_freq = aud_hdev->tx_comm.fmt_para.timing.pixel_freq;
++		aud_wire_cs = aud_hdev->tx_comm.fmt_para.cs;
++		aud_wire_cd = aud_hdev->tx_comm.fmt_para.cd;
++		aud_wire_frl = aud_hdev->frl_rate;
++		aud_on_wire = true;
++	}
+ 	mutex_unlock(&aud_mutex);
+ 	audio_mute_op(audio_param->aud_output_en);
+ 	return 0;
+--- a/drivers/media/vout/hdmitx_common/hdmitx_audio.c
++++ b/drivers/media/vout/hdmitx_common/hdmitx_audio.c
+@@ -792,7 +792,13 @@
+ 	enum hdmi_audio_sampsize n_size = aud_size_map(aud_param->size);
+ 
+ 	if (aud_param->prepare) {
+-		hdmitx_hw_cntl_misc(tx_hw_base, MISC_AUDIO_ACR_CTRL, 0);
++		/*
++		 * ACR keeps running through a prepare: it depends only on the
++		 * sample rate and the TMDS clock, and setaudmode rewrites N when
++		 * the rate changes. Switched off, the sink loses its audio clock
++		 * at every stream restart; a burst of chapter skips left a
++		 * Marantz AVR silent on DTS-HD until it was power-cycled.
++		 */
+ 		hdmitx_hw_cntl_misc(tx_hw_base, MISC_AUDIO_PREPARE, 0);
+ 		tx_aud_param->type = CT_PREPARE;
+ 		HDMITX_INFO("%s[%d] audio prepare\n", __func__, __LINE__);

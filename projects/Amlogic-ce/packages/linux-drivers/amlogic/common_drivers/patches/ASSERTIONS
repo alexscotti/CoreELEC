@@ -184,3 +184,7 @@ drivers/media/enhancement/amdolby_vision/amdv.c:	if (vf && toggle_mode_1 == 2 &&
 
 # --- 9022: video pts pop in packet order (upstream 05af0b0be, needed by media_modules b97b3e82 vvc1) ---
 drivers/media/frame_sync/ptsserv.c:EXPORT_SYMBOL(pts_pop_offset_us64);:1
+
+# --- 9023: a restarted audio stream (seek, chapter skip) keeps ACR and its setup ---
+drivers/media/vout/hdmitx_common/hdmitx_audio.c:ACR keeps running through a prepare:1
+drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:WIRE: audio unchanged: ACR, channel status and InfoFrame kept:1

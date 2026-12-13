@@ -28,10 +28,11 @@ drivers/frame_provider/decoder/utils/vdec.c:vld stream fetch stopped before the 
 # --- 9004: vh265 never re-takes an output/recycled picture as the first frame; output loop bounded ---
 drivers/frame_provider/decoder/h265/vh265.c:if (pic->output_mark &&:1
 drivers/frame_provider/decoder/h265/vh265.c:output loop bound hit:1
-# --- 9006: the progressive-VC-1 frame copy is cache-coherent and precedes the buffer release ---
-drivers/frame_provider/decoder/vc1/vvc1.c:codec_mm_dma_flush(src, size, DMA_FROM_DEVICE);:1
-drivers/frame_provider/decoder/vc1/vvc1.c:codec_mm_dma_flush(dst, size, DMA_TO_DEVICE);:1
-drivers/frame_provider/decoder/vc1/vvc1.c:the copy has been taken from it:1
+# --- upstream since b97b3e82 (replaces our 9006): vvc1 decodes into display buffers, no CPU frame copy ---
+drivers/frame_provider/decoder/vc1/vvc1.c:a slot frees once the display took its picture; this paces decoding to display:1
+drivers/frame_provider/decoder/vc1/vvc1.c:codec_mm_dma_flush:0
+drivers/frame_provider/decoder/vc1/vvc1.c:a skip already showed the held anchor:1
+drivers/frame_provider/decoder/vc1/vvc1.c:pts_pop_offset_us64:2
 
 # --- 9007: vvc1 remove() stops the recycle timer before cancelling the error work ---
 drivers/frame_provider/decoder/vc1/vvc1.c:	 * so it goes first: cancelled before it, the work could be queued again:1

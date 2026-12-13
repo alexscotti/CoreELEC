@@ -181,3 +181,6 @@ drivers/media/vout/hdmitx20/hdmi_tx_main.c:"%02hhx", &hdev->tx_comm.custom_EDID_
 # --- 9021: a kept frame (decoder reset, trick play) is composited BL-only ---
 drivers/media/enhancement/amdolby_vision/amdv.c:kept frame %p: no el, composite bl only:1
 drivers/media/enhancement/amdolby_vision/amdv.c:	if (vf && toggle_mode_1 == 2 &&:1
+
+# --- 9022: video pts pop in packet order (upstream 05af0b0be, needed by media_modules b97b3e82 vvc1) ---
+drivers/media/frame_sync/ptsserv.c:EXPORT_SYMBOL(pts_pop_offset_us64);:1

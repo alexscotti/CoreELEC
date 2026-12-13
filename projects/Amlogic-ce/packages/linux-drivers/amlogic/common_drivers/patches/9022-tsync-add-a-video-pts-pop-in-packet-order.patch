@@ -1,0 +1,99 @@
+From 05af0b0be4a2214ef81249c0c2465f8660a6ceff Mon Sep 17 00:00:00 2001
+From: matthane <matthan.evans@icloud.com>
+Date: Sat, 12 Dec 2026 01:35:49 -0600
+Subject: [PATCH] tsync: add a video pts pop in packet order
+
+A video lookup returns the last record at or before the offset the
+decoder reports. vvc1 can report an offset before the picture's own
+record, so its decode-time stamps miss or take another packet's time.
+No export takes the records in packet order instead.
+---
+ drivers/media/frame_sync/ptsserv.c            | 46 +++++++++++++++++++
+ .../linux/amlogic/media/frame_sync/ptsserv.h  |  7 +++
+ 2 files changed, 53 insertions(+)
+
+diff --git a/drivers/media/frame_sync/ptsserv.c b/drivers/media/frame_sync/ptsserv.c
+index 6d9b088ea..a4fdaf3c9 100644
+--- a/drivers/media/frame_sync/ptsserv.c
++++ b/drivers/media/frame_sync/ptsserv.c
+@@ -1299,6 +1299,52 @@ int pts_lookup_offset_us64(u8 type, u32 offset, u32 *val,
+ }
+ EXPORT_SYMBOL(pts_lookup_offset_us64);
+ 
++int pts_pop_offset_us64(u8 type, u32 offset, u32 *val, u64 *us64)
++{
++	struct pts_table_s *ptable;
++	struct pts_rec_s *p = NULL;
++	struct pts_rec_s *next = NULL;
++	unsigned long flags;
++	int res = -1;
++
++	if (type >= PTS_TYPE_MAX)
++		return -EINVAL;
++
++	ptable = &pts_table[type];
++
++	spin_lock_irqsave(&lock, flags);
++	if (likely(ptable->status == PTS_RUNNING)) {
++		list_for_each_entry_safe(p, next, &ptable->valid_list, list) {
++			if (ptable->pts_search == &p->list)
++				ptable->pts_search = p->list.next;
++
++			/* a packet that ends at or before the offset had no event */
++			if (!list_is_last(&p->list, &ptable->valid_list) &&
++			    OFFSET_EQLATER(offset, next->offset)) {
++				list_move_tail(&p->list, &ptable->free_list);
++				continue;
++			}
++
++			if (p->val == 0)	/* 0 reads as no pts downstream */
++				p->val = 1;
++			*val = p->val;
++			*us64 = p->pts_us64;
++#ifdef CALC_CACHED_TIME
++			ptable->last_checkout_pts = p->val;
++			ptable->last_checkout_offset = offset;
++#endif
++			list_move_tail(&p->list, &ptable->free_list);
++			ptable->first_lookup_ok = 1;
++			res = 0;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&lock, flags);
++
++	return res;
++}
++EXPORT_SYMBOL(pts_pop_offset_us64);
++
+ int pts_pickout_offset_us64(u8 type, u32 offset, u32 *val, u32 pts_margin,
+ 			    u64 *us64)
+ {
+diff --git a/include/linux/amlogic/media/frame_sync/ptsserv.h b/include/linux/amlogic/media/frame_sync/ptsserv.h
+index b1d2cd163..7c486b248 100644
+--- a/include/linux/amlogic/media/frame_sync/ptsserv.h
++++ b/include/linux/amlogic/media/frame_sync/ptsserv.h
+@@ -43,6 +43,8 @@ int pts_lookup_offset(u8 type, u32 offset, u32 *val,
+ int pts_lookup_offset_us64(u8 type, u32 offset, u32 *val,
+ 			   u32 *frame_size, u32 pts_margin, u64 *us64);
+ 
++int pts_pop_offset_us64(u8 type, u32 offset, u32 *val, u64 *us64);
++
+ int pts_pickout_offset_us64(u8 type, u32 offset,
+ 			    u32 *val, u32 pts_margin,
+ 			    u64 *us64);
+@@ -121,6 +123,11 @@ int __weak pts_lookup_offset_us64(u8 type, u32 offset, u32 *val,
+ 	return -1;
+ }
+ 
++int __weak pts_pop_offset_us64(u8 type, u32 offset, u32 *val, u64 *us64)
++{
++	return -1;
++}
++
+ int __weak pts_pickout_offset_us64(u8 type, u32 offset,
+ 			    u32 *val, u32 pts_margin,
+ 			    u64 *us64)
+-- 
+2.49.0
+

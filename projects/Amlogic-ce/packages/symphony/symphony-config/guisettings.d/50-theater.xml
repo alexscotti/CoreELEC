@@ -11,7 +11,6 @@
   <setting id="videoscreen.whitelist">0384002160060.00000pstd,0384002160059.94006pstd,0384002160050.00000pstd,0384002160030.00000pstd,0384002160029.97003pstd,0384002160025.00000pstd,0384002160024.00000pstd,0384002160023.97602pstd,0192001080024.00000ptabfrp,0192001080023.97602ptabfrp</setting>
   <setting id="powermanagement.shutdownstate">3</setting>
   <setting id="addons.updatemode">1</setting>
-  <setting id="coreelec.amlogic.dolbyvisionled">1</setting>
   <setting id="system.playlistspath">special://profile/playlists/</setting>
   <settinglevel>3</settinglevel>
 </settings>

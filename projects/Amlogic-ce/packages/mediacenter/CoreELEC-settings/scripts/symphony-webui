@@ -52,6 +52,7 @@ PORT = int(os.environ.get('SYM_PORT', '80'))
 REBOOT_CMD = os.environ.get('SYM_REBOOT', 'systemctl reboot').split()
 OS_RELEASE = os.environ.get('SYM_OS_RELEASE', '/etc/os-release')
 DOVI_CMD = os.environ.get('SYM_DOVI', '/usr/lib/coreelec/symphony-dovi status').split()
+AMDV_PARAMS = os.environ.get('SYM_AMDV_PARAMS', '/sys/module/aml_media/parameters')
 
 # Where the two forks a slot is built from live: BUILD_ID is a commit of the
 # CoreELEC fork, KODI_COMMIT one of the xbmc fork (os-release and MANIFEST).
@@ -170,6 +171,58 @@ def dolby_vision():
             'why': why,
             'corrections': [c for c in kv.get('dovi_corrections', '').split(',') if c]
                            if loaded else []}
+
+
+def dolby_vision_tunnel(direct=None):
+    """The kernel's dolby_vision_tunnel_direct (standard Dolby Vision sent
+    with core 3 converting nothing and the metadata's matrices rewritten to
+    match: only for a display known to read them, SymphonyVP). `direct`
+    given: written first. Answers {"direct": what is asked for, "on": whether
+    it is in force on the picture being sent}, or None on a kernel without it.
+    Not kept over a boot: whoever knows the display asks again."""
+    path = os.path.join(AMDV_PARAMS, 'dolby_vision_tunnel_direct')
+    try:
+        if direct is not None:
+            with open(path, 'w') as f:
+                f.write('1' if direct else '0')
+        with open(path) as f:
+            want = int(f.read().strip() or 0)
+        with open(path + '_on') as f:
+            on = int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return None
+    return {'direct': 1 if want else 0, 'on': 1 if on else 0}
+
+
+TUNNEL_LEASE_MAX_S = 3600
+_tunnel_lock = threading.Lock()
+_tunnel_timer = None
+
+
+def tunnel_ask(direct, lease_s=None):
+    """dolby_vision_tunnel(direct), and with `lease_s` the switch goes off
+    again by itself that many seconds later unless asked for again first: a
+    controller that stops asking (it lost the display, or went away) leaves
+    the box sending the standard picture. No lease: until asked otherwise, or
+    the next boot."""
+    global _tunnel_timer
+    with _tunnel_lock:
+        if _tunnel_timer is not None:
+            _tunnel_timer.cancel()
+            _tunnel_timer = None
+        now = dolby_vision_tunnel(direct)
+        if now is not None and direct and lease_s:
+            def lapse():
+                global _tunnel_timer
+                with _tunnel_lock:
+                    if _tunnel_timer is t:
+                        _tunnel_timer = None
+                        dolby_vision_tunnel(False)
+            t = threading.Timer(lease_s, lapse)
+            t.daemon = True
+            t.start()
+            _tunnel_timer = t
+        return now
 
 
 def os_release():
@@ -1004,13 +1057,32 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == '/status.json':
             return self.json(200, {'running': running_slot(), 'selected': selected_slot(),
                                    'slots': {s: slot_info(s) for s in 'AB'},
-                                   'dolby_vision': dolby_vision()})
+                                   'dolby_vision': dolby_vision(),
+                                   'dolby_vision_tunnel': dolby_vision_tunnel()})
         self.send(404, 'not found', 'text/plain')
 
     def do_POST(self):
         u = urlparse(self.path)
         if u.path == '/firmware_chunk':
             return self.chunk()
+        if u.path == '/dolby_vision_tunnel':
+            # {"direct": true|false, "lease_s": seconds (optional)} -> the
+            # same answer as status.json's key
+            n = int(self.headers.get('Content-Length') or 0)
+            try:
+                body = json.loads(self.rfile.read(n).decode('utf-8', 'replace') or '{}')
+                want, lease = body.get('direct'), body.get('lease_s')
+            except (ValueError, AttributeError):
+                want, lease = None, None
+            if not isinstance(want, (bool, int)) or not (
+                    lease is None or (isinstance(lease, (int, float)) and not isinstance(lease, bool)
+                                      and 0 < lease <= TUNNEL_LEASE_MAX_S)):
+                return self.json(400, {'error': 'body: {"direct": true|false, "lease_s": 1..%d (optional)}'
+                                                % TUNNEL_LEASE_MAX_S})
+            now = tunnel_ask(bool(want), lease)
+            if now is None:
+                return self.json(404, {'error': 'this kernel has no dolby_vision_tunnel_direct'})
+            return self.json(200, now)
         if u.path == '/host_management':
             n = int(self.headers.get('Content-Length') or 0)
             form = parse_qs(self.rfile.read(n).decode('utf-8', 'replace'))

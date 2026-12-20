@@ -232,7 +232,8 @@ def main():
     port = free_port()
     env = dict(os.environ, SYM_FLASH=flash, SYM_DATA=data, SYM_CMDLINE=cmdline,
                SYM_PORT=str(port), SYM_REBOOT='touch ' + rebooted, SYM_NO_MDNS='1',
-               SYM_OS_RELEASE=osrel, SYM_DOVI=dovi_stub)
+               SYM_OS_RELEASE=osrel, SYM_DOVI=dovi_stub,
+               SYM_AMDV_PARAMS=os.path.join(tmp, 'amdv'))
     srv = subprocess.Popen([sys.executable, SERVER], env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     base = 'http://127.0.0.1:%d' % port
@@ -313,6 +314,45 @@ def main():
         check(not d['loaded'] and d['why'] == 'unknown', 'status.json: no answer from symphony-dovi is unknown')
         j = json.loads(req('/status.json')[1])
         check(j.get('running') == 'A' and 'slots' in j, 'status.json still carries the slots')
+        # --- the direct Dolby Vision tunnel (kernel dolby_vision_tunnel_direct)
+        amdv = os.path.join(tmp, 'amdv')
+        tj = lambda body: req('/dolby_vision_tunnel', data=body, headers={'Content-Type': 'application/json'})
+        check(j.get('dolby_vision_tunnel', 0) is None, 'status.json: a kernel without the switch says null')
+        st, b = tj(b'{"direct": true}')
+        check(st == 404, 'tunnel: asked of a kernel without the switch: 404')
+        os.makedirs(amdv)
+        open(os.path.join(amdv, 'dolby_vision_tunnel_direct'), 'w').write('0\n')
+        open(os.path.join(amdv, 'dolby_vision_tunnel_direct_on'), 'w').write('0\n')
+        check(json.loads(req('/status.json')[1])['dolby_vision_tunnel'] == {'direct': 0, 'on': 0},
+              'status.json: the switch, off')
+        st, b = tj(b'{"direct": true}')
+        check(st == 200 and json.loads(b) == {'direct': 1, 'on': 0}
+              and open(os.path.join(amdv, 'dolby_vision_tunnel_direct')).read() == '1',
+              'tunnel: asked for, written to the kernel, not yet in force')
+        open(os.path.join(amdv, 'dolby_vision_tunnel_direct_on'), 'w').write('1\n')
+        check(json.loads(req('/status.json')[1])['dolby_vision_tunnel'] == {'direct': 1, 'on': 1},
+              'status.json: in force once the kernel says so')
+        st, b = tj(b'{"direct": false}')
+        check(st == 200 and json.loads(b)['direct'] == 0
+              and open(os.path.join(amdv, 'dolby_vision_tunnel_direct')).read() == '0', 'tunnel: withdrawn')
+        check(tj(b'{"direct": "yes"}')[0] == 400 and tj(b'not json')[0] == 400 and tj(b'{}')[0] == 400,
+              'tunnel: a body that is not {"direct": true|false} is refused')
+        check(open(os.path.join(amdv, 'dolby_vision_tunnel_direct')).read() == '0', 'tunnel: a refused body writes nothing')
+        rd = lambda: open(os.path.join(amdv, 'dolby_vision_tunnel_direct')).read()
+        check(tj(b'{"direct": true, "lease_s": 0}')[0] == 400 and tj(b'{"direct": true, "lease_s": 99999}')[0] == 400
+              and tj(b'{"direct": true, "lease_s": true}')[0] == 400 and rd() == '0', 'tunnel: a lease out of range is refused')
+        tj(b'{"direct": true, "lease_s": 1.2}')
+        time.sleep(0.6)
+        tj(b'{"direct": true, "lease_s": 1.2}')
+        time.sleep(0.9)
+        check(rd() == '1', 'tunnel: a lease asked for again in time holds')
+        time.sleep(0.8)
+        check(rd() == '0', 'tunnel: a lease not renewed goes off by itself')
+        tj(b'{"direct": true, "lease_s": 0.5}')
+        tj(b'{"direct": true}')
+        time.sleep(0.9)
+        check(rd() == '1', 'tunnel: asked for without a lease after one with: stays')
+        tj(b'{"direct": false}')
 
         st, page = req('/host_management')
         page = page.decode()

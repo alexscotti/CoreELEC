@@ -1,0 +1,223 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: amdv: standard Dolby Vision out with core 3 converting nothing
+
+Standard ("TV-led") Dolby Vision leaves this box through core 3, which takes
+the blended picture from the working space of cores 1 and 2 to the tunnel's
+I P T: to L' M' S', to light, a 3x3 (the working space's crosstalk to the
+tunnel's), back to PQ and a last matrix. The display then undoes it with the
+two matrices the metadata carries. For a display that reads those matrices
+from the metadata the round trip buys nothing.
+
+dolby_vision_tunnel_direct (module parameter, 0 by default) sets core 3's
+output operating mode to 1 instead of 5 for a standard Dolby Vision picture
+and replaces the two matrices in the metadata sent with it: the first by core
+3's own first matrix, the second by itself times core 3's second. Both come
+from the registers the Dolby module computed for the frame, so nothing is
+assumed about the working space. Low latency, HDR10 and SDR out are not
+touched, nor is anything when the metadata is not of the form expected.
+dolby_vision_tunnel_direct_on reads 1 while it is in force.
+
+Measured on an AM9 Pro (S928X) into a SymphonyVP, 2026-12-20, a chart of 196
+flat patches, frames read from the receiver's memory: in mode 1 the tunnel
+carries core 3's input (decoded with the two replacement matrices it agrees
+with the standard picture to about one 12-bit code of L and M; greys read 2
+codes of I higher than through core 3, at every level), and the metadata
+still arrives whole.
+
+Only for a display known to follow the metadata's matrices (SymphonyVP).
+Any other shows wrong colours: nothing in this tree turns it on.
+
+ .../enhancement/amdolby_vision/amdv_hw.c      | 134 +++++++++++++++++-
+ 1 file changed, 129 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/media/enhancement/amdolby_vision/amdv_hw.c b/drivers/media/enhancement/amdolby_vision/amdv_hw.c
+index fe9b1cd..0f1ac5d 100644
+--- a/drivers/media/enhancement/amdolby_vision/amdv_hw.c
++++ b/drivers/media/enhancement/amdolby_vision/amdv_hw.c
+@@ -114,6 +114,35 @@ static u32 stb_core_setting_update_flag = CP_FLAG_CHANGE_ALL;
+ static unsigned int bypass_core1a_composer;
+ static unsigned int bypass_core1b_composer;
+ static int operate_mode;
++
++/* Standard ("TV-led") Dolby Vision out with core 3 converting nothing.
++ *
++ * Core 3 normally takes the blended picture from the working space of cores
++ * 1 and 2 to the tunnel's I P T: to L' M' S', to light, a 3x3, back to PQ and
++ * a last matrix. The metadata sent with the picture tells the display how to
++ * undo exactly that: its first matrix (I P T -> L' M' S') and its second
++ * (applied in light). With this on, core 3 is set to tunnel its input as it
++ * is (output operating mode 1), and the two matrices in the metadata are
++ * replaced by the ones that describe the working space instead: core 3's own
++ * first matrix, and the metadata's second times core 3's second. A display
++ * that reads the matrices from the metadata shows the same picture, without
++ * the picture having gone to light and back once more in this box.
++ *
++ * Off by default: only for a display known to follow the metadata's matrices
++ * (SymphonyVP does). dolby_vision_tunnel_direct_on reads 1 while it is in
++ * force (standard Dolby Vision is being sent and the metadata could be
++ * rewritten).
++ */
++static unsigned int dolby_vision_tunnel_direct;
++module_param(dolby_vision_tunnel_direct, uint, 0664);
++MODULE_PARM_DESC(dolby_vision_tunnel_direct, "\n standard dv out: core3 tunnels its input, metadata matrices rewritten\n");
++static unsigned int dolby_vision_tunnel_direct_on;
++module_param(dolby_vision_tunnel_direct_on, uint, 0444);
++MODULE_PARM_DESC(dolby_vision_tunnel_direct_on, "\n dolby_vision_tunnel_direct in force\n");
++/* the frame being programmed goes out direct (set by apply_stb_core_settings) */
++static bool core3_tunnel_direct;
++#define TUNNEL_MD_M1 2		/* the display metadata's first matrix: 9 x s16, 8192 as one */
++#define TUNNEL_MD_M2 32		/* its second: 9 x s16, 16384 as one */
+ bool force_bypass_from_prebld_to_vadj1;/* t3/t5w, 1d93 bit0 -> 1d26 bit8*/
+ 
+ #define MAX_CORE3_METADATA 204 /*0x3324~0x33f0 = 204*/
+@@ -3247,8 +3276,11 @@ static int dv_core3_set
+ 	    (cur_dv_mode == AMDV_OUTPUT_MODE_IPT_TUNNEL ||
+ 	    cur_dv_mode == AMDV_OUTPUT_MODE_IPT)) {
+ 		/*v2.5 sink-led: output operating mode =  5 */
+-		VSYNC_WR_DV_REG(CORE3_REG_START + 1, operate_mode ? operate_mode : 5);
+-		VSYNC_WR_DV_REG(CORE3_REG_START + 1, operate_mode ? operate_mode : 5);
++		/* dolby_vision_tunnel_direct: 1, the input tunnelled as it is */
++		VSYNC_WR_DV_REG(CORE3_REG_START + 1, operate_mode ? operate_mode :
++				(core3_tunnel_direct ? 1 : 5));
++		VSYNC_WR_DV_REG(CORE3_REG_START + 1, operate_mode ? operate_mode :
++				(core3_tunnel_direct ? 1 : 5));
+ 	} else {
+ 		VSYNC_WR_DV_REG(CORE3_REG_START + 1, cur_dv_mode);
+ 		VSYNC_WR_DV_REG(CORE3_REG_START + 1, cur_dv_mode);
+@@ -3443,6 +3475,79 @@ void dolby_core3_meta_reg_set(u32 slice_num,
+ 
+ }
+ 
++/* Byte n of the display metadata as raw_metadata holds it: byte 0 is the low
++ * byte of word 0 (whose bits 23:8 are the size), the rest four to a word,
++ * low byte first, from word 1 (as dolby_core3_meta_reg_set unpacks it).
++ */
++static inline u32 tunnel_md_get(const u32 *raw, u32 n)
++{
++	return n ? (raw[1 + (n - 1) / 4] >> (8 * ((n - 1) % 4))) & 0xff : raw[0] & 0xff;
++}
++
++static inline void tunnel_md_put16(u32 *raw, u32 n, s32 v)
++{
++	u32 i;
++
++	for (i = 0; i < 2; i++, n++) {
++		u32 sh = 8 * ((n - 1) % 4);
++		u32 *w = &raw[1 + (n - 1) / 4];
++
++		*w = (*w & ~(0xffU << sh)) | (((v >> (8 * (1 - i))) & 0xff) << sh);
++	}
++}
++
++static inline s64 tunnel_md_scale(s64 v, int right)
++{
++	if (right <= 0)
++		return v << -right;
++	return v >= 0 ? (v + (1LL << (right - 1))) >> right :
++		-((-v + (1LL << (right - 1))) >> right);
++}
++
++/* The metadata for a picture core 3 does not convert (see
++ * dolby_vision_tunnel_direct): `raw` copied to `out` with its two matrices
++ * replaced, from core 3's registers `dm3` (words 0-4 its first matrix and
++ * shift, 5-9 its second). False, and nothing to use, when the metadata is
++ * not of the form expected or a number does not fit.
++ */
++static bool tunnel_direct_md(const u32 *dm3, const u32 *raw, u32 md_size, u32 *out)
++{
++	s32 a[9], b[9], m2[9];
++	s64 m1n[9], m2n[9];
++	u32 sa = dm3[4] >> 16;
++	u32 sb = dm3[9] >> 16;
++	u32 len = (raw[0] >> 8) & 0xffff;
++	int i, r, c, k;
++
++	if (md_size < 2 + (TUNNEL_MD_M2 + 18 + 2) / 4 || md_size > MAX_CORE3_METADATA ||
++	    len < TUNNEL_MD_M2 + 18 || sa > 15 || sb > 15)
++		return false;
++	for (i = 0; i < 9; i++) {
++		a[i] = (s16)(dm3[i / 2] >> (16 * (i & 1)));
++		b[i] = (s16)(dm3[5 + i / 2] >> (16 * (i & 1)));
++		m2[i] = (s16)((tunnel_md_get(raw, TUNNEL_MD_M2 + 2 * i) << 8) |
++			      tunnel_md_get(raw, TUNNEL_MD_M2 + 2 * i + 1));
++	}
++	for (r = 0; r < 3; r++)
++		for (c = 0; c < 3; c++) {
++			s64 v = 0;
++
++			for (k = 0; k < 3; k++)
++				v += (s64)m2[r * 3 + k] * b[k * 3 + c];
++			m2n[r * 3 + c] = tunnel_md_scale(v, sb);
++			m1n[r * 3 + c] = tunnel_md_scale(a[r * 3 + c], (int)sa - 13);
++		}
++	for (i = 0; i < 9; i++)
++		if (m1n[i] < -32768 || m1n[i] > 32767 || m2n[i] < -32768 || m2n[i] > 32767)
++			return false;
++	memcpy(out, raw, md_size * sizeof(u32));
++	for (i = 0; i < 9; i++) {
++		tunnel_md_put16(out, TUNNEL_MD_M1 + 2 * i, (s32)m1n[i]);
++		tunnel_md_put16(out, TUNNEL_MD_M2 + 2 * i, (s32)m2n[i]);
++	}
++	return true;
++}
++
+ void apply_stb_core_settings(dma_addr_t dma_paddr,
+ 				    bool enable_core1a,
+ 				    bool enable_core1b,
+@@ -3472,6 +3577,8 @@ void apply_stb_core_settings(dma_addr_t dma_paddr,
+ 	struct dm_reg_ipcore2 *p_dm_reg2 = &new_dovi_setting.dm_reg2;
+ 	struct dm_reg_ipcore3 *p_dm_reg3 = &new_dovi_setting.dm_reg3;
+ 	struct md_reg_ipcore3 *p_md_reg3 = &new_dovi_setting.md_reg3;
++	static u32 tunnel_md[MAX_CORE3_METADATA + 1];
++	u32 *raw_md;
+ 	static int last_core_switch;
+ 	int cur_core_switch = 0;
+ 	bool dv_unique_drm = false;
+@@ -3787,11 +3894,28 @@ void apply_stb_core_settings(dma_addr_t dma_paddr,
+ 		}
+ 		update_core3_slice_info(vinfo->width, v_height);
+ 
++		raw_md = p_md_reg3->raw_metadata;
++		core3_tunnel_direct = false;
++		if (dolby_vision_tunnel_direct && multi_dv_mode && !operate_mode &&
++		    dolby_vision_ll_policy == DOLBY_VISION_LL_DISABLE &&
++		    dolby_vision_mode == AMDV_OUTPUT_MODE_IPT_TUNNEL &&
++		    !dovi_ll_enable && !diagnostic_enable &&
++		    !(dolby_vision_flags & FLAG_CERTIFICATION) &&
++		    tunnel_direct_md((u32 *)p_dm_reg3, raw_md, p_md_reg3->size, tunnel_md)) {
++			core3_tunnel_direct = true;
++			raw_md = tunnel_md;
++		}
++		if (dolby_vision_tunnel_direct_on != core3_tunnel_direct) {
++			pr_info("amdv: standard dv out: core3 %s\n",
++				core3_tunnel_direct ? "tunnels its input (tunnel_direct)" : "converts");
++			dolby_vision_tunnel_direct_on = core3_tunnel_direct;
++		}
++
+ 		for (i = 0; i < core3_slice_info.vpp0_post_info.slice_num; i++)
+ 			dv_core3_set
+ 				(26, p_md_reg3->size,
+ 				 (uint32_t *)p_dm_reg3,
+-				 p_md_reg3->raw_metadata,
++				 raw_md,
+ 				 i,
+ 				 core3_slice_info.vpp0_post_info.slice[i].hsize,
+ 				 core3_slice_info.vpp0_post_info.slice[i].vsize,
+@@ -3841,7 +3965,7 @@ void apply_stb_core_settings(dma_addr_t dma_paddr,
+ 					 core3_slice_info.vpp0_post_info.vpp_post_blend_hsize,
+ 					 core3_slice_info.vpp0_post_info.overlap_hsize,
+ 					 p_md_reg3->size,
+-					 p_md_reg3->raw_metadata);
++					 raw_md);
+ 			} else {
+ 				VSYNC_WR_DV_REG_BITS(SLICE0_META_CTRL0,
+ 						0, 0, 4);	/* disable meta data scaramble*/
+@@ -3851,7 +3975,7 @@ void apply_stb_core_settings(dma_addr_t dma_paddr,
+ #ifdef V2_4_3
+ 		if (need_send_emp_meta(vinfo)) {
+ 			convert_hdmi_metadata
+-				(p_md_reg3->raw_metadata);
++				(raw_md);
+ #if REMOVE_OLD_DV_FUNC
+ 			send_dv_emp(EOTF_T_DOLBYVISION,
+ 				dolby_vision_mode ==

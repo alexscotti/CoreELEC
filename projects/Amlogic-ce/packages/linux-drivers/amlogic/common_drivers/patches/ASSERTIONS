@@ -188,3 +188,12 @@ drivers/media/frame_sync/ptsserv.c:EXPORT_SYMBOL(pts_pop_offset_us64);:1
 # --- 9023: a restarted audio stream (seek, chapter skip) keeps ACR and its setup ---
 drivers/media/vout/hdmitx_common/hdmitx_audio.c:ACR keeps running through a prepare:1
 drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:WIRE: audio unchanged: ACR, channel status and InfoFrame kept:1
+
+# --- 0019: standard DV out, core 3 converting nothing -------------------------
+drivers/media/enhancement/amdolby_vision/amdv_hw.c:module_param(dolby_vision_tunnel_direct, uint, 0664);:1
+drivers/media/enhancement/amdolby_vision/amdv_hw.c:(core3_tunnel_direct ? 1 : 5));:2
+drivers/media/enhancement/amdolby_vision/amdv_hw.c:static bool tunnel_direct_md(const u32 *dm3, const u32 *raw, u32 md_size, u32 *out):1
+# the rewritten metadata must reach all three users, or the picture and its
+# matrices disagree
+drivers/media/enhancement/amdolby_vision/amdv_hw.c:p_md_reg3->raw_metadata:1
+drivers/media/enhancement/amdolby_vision/amdv_hw.c:		tunnel_md_put16(out, TUNNEL_MD_M2 + 2 * i, (s32)m2n[i]);:1

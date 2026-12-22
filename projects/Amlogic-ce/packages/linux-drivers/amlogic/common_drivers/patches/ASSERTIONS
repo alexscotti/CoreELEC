@@ -197,3 +197,10 @@ drivers/media/enhancement/amdolby_vision/amdv_hw.c:static bool tunnel_direct_md(
 # matrices disagree
 drivers/media/enhancement/amdolby_vision/amdv_hw.c:p_md_reg3->raw_metadata:1
 drivers/media/enhancement/amdolby_vision/amdv_hw.c:		tunnel_md_put16(out, TUNNEL_MD_M2 + 2 * i, (s32)m2n[i]);:1
+
+# --- 9024: 4:2:0 chroma lines where the stream signals them (VD1, and the EL on VD2) ---
+drivers/media/video_sink/video_hw.c:module_param(xbmc_chroma_loc_type, int, 0664);:1
+drivers/media/video_sink/video_hw.c:		else if (sited):1
+drivers/media/video_sink/video_hw.c:		} else if (sited) {:1
+drivers/media/video_sink/video_hw.c:			vini_phase = el_chroma_vsiting(vf);:1
+drivers/media/video_sink/video_hw.c:				el_chroma_vsiting(vf);:1

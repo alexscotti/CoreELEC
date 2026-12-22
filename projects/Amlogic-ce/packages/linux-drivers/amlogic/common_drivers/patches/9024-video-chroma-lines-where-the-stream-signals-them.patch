@@ -1,0 +1,159 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: video: 4:2:0 chroma lines where the stream signals them
+
+The chroma formatters centred every stream's 4:2:0 chroma lines between the
+luma lines. UHD Blu-ray and most HDR10 and Dolby Vision encodes put them on
+the top luma line (chroma_sample_loc_type 2), so their colour sat half a luma
+line too low. The player writes the stream's type to xbmc_chroma_loc_type.
+
+The vertical part of pannal/linux-amlogic#39 (v-lix, 4.9 kernel, measured on
+a G12B): progressive 4:2:0 on VD1, AFBC and MIF, and the Dolby Vision
+enhancement layer on VD2. Its horizontal part is not taken: with Source
+direct, chroma_passthrough (9017) already hands the link the stream's own
+samples, and for a 4:2:0 output its line repeat (bit 1) goes before this.
+---
+ drivers/media/video_sink/video_hw.c | 1 file changed
+
+--- a/drivers/media/video_sink/video_hw.c	2026-12-22 16:46:35
++++ b/drivers/media/video_sink/video_hw.c	2026-12-22 16:46:35
+@@ -2176,7 +2176,73 @@
+ 		(VPP_INPUT_CTRL, 0x440);
+ 
+ }
++
++/*
++ * Where a 4:2:0 stream's chroma lines lie (Symphony; the vertical part of
++ * pannal/linux-amlogic#39 by v-lix, for the 4.9 kernel).
++ *
++ * chroma_sample_loc_type (H.264/H.265 VUI, 0..5) of the stream being played.
++ * The hardware decoders do not report it, so the player writes it when it
++ * opens a stream; -1, and a player that never writes it, keep the centre.
++ */
++static int xbmc_chroma_loc_type = -1;
++module_param(xbmc_chroma_loc_type, int, 0664);
++MODULE_PARM_DESC(xbmc_chroma_loc_type,
++		 "\n chroma_sample_loc_type of the stream, -1 if unknown\n");
+ 
++/* For the Dolby Vision EL on VD2, chosen with the VD1 (BL) frame: for an EL
++ * of the BL's size and for one of half its height.
++ */
++static u32 vd1_chroma_vsiting =
++	VFORMATTER_RPTLINE0_EN | (0xc << VFORMATTER_INIPHASE_BIT);
++static u32 vd1_half_el_vsiting =
++	VFORMATTER_RPTLINE0_EN | (0xc << VFORMATTER_INIPHASE_BIT);
++static u32 vd1_frame_height;
++
++/*
++ * The chroma formatters (AFBC and MIF, same fields) step half a chroma line
++ * per output line; the initial phase (1/16 of a chroma line) and the line 0
++ * repeat place the chroma lines:
++ *   centre, type 0 and 1 (and unknown): line 0 repeat, phase 0xc
++ *   top,    type 2 and 3: no repeat, phase 0
++ *   bottom, type 4 and 5: line 0 repeat, phase 0x8
++ */
++static u32 chroma_vsiting(int loc)
++{
++	if (loc == 2 || loc == 3)
++		return 0 << VFORMATTER_INIPHASE_BIT;
++	if (loc == 4 || loc == 5)
++		return VFORMATTER_RPTLINE0_EN |
++			(0x8 << VFORMATTER_INIPHASE_BIT);
++	return VFORMATTER_RPTLINE0_EN | (0xc << VFORMATTER_INIPHASE_BIT);
++}
++
++/*
++ * The same for a Dolby Vision EL of half the BL's height. The composer
++ * upsamples it 2:1 with luma and chroma lines centred alike (ETSI GS CCM 001
++ * annex B), so in EL lines its chroma lies 1/4 (top), 1/2 (centre) or 3/4
++ * (bottom) of a line below a luma line.
++ */
++static u32 half_el_chroma_vsiting(int loc)
++{
++	if (loc == 2 || loc == 3)
++		return VFORMATTER_RPTLINE0_EN |
++			(0xe << VFORMATTER_INIPHASE_BIT);
++	if (loc == 4 || loc == 5)
++		return VFORMATTER_RPTLINE0_EN |
++			(0xa << VFORMATTER_INIPHASE_BIT);
++	return VFORMATTER_RPTLINE0_EN | (0xc << VFORMATTER_INIPHASE_BIT);
++}
++
++/* EL frame on VD2: its position from the one chosen with the BL frame */
++static u32 el_chroma_vsiting(struct vframe_s *vf)
++{
++	u32 h = (vf->type & VIDTYPE_COMPRESS) ? vf->compHeight : vf->height;
++
++	return h < vd1_frame_height ?
++		vd1_half_el_vsiting : vd1_chroma_vsiting;
++}
++
+ static void vd1_set_dcu(struct video_layer_s *layer,
+ 			struct vpp_frame_par_s *frame_par,
+ 			struct vframe_s *vf)
+@@ -2198,6 +2264,9 @@
+ 	u8 vpp_index = layer->vpp_index;
+ 	bool skip_afbc = false;
+ 	u32 vscale_skip_count = 0;
++	u32 vsiting;
++	bool sited;
++	int loc;
+ 
+ 	if (!vf) {
+ 		pr_info("%s vf NULL, return\n", __func__);
+@@ -2227,6 +2296,16 @@
+ 	if ((type & VIDTYPE_MVC) || is_enable_3d_to_2d())
+ 		is_mvc = true;
+ 
++	loc = READ_ONCE(xbmc_chroma_loc_type);
++	vsiting = chroma_vsiting(loc);
++	vd1_chroma_vsiting = vsiting;
++	vd1_half_el_vsiting = half_el_chroma_vsiting(loc);
++	vd1_frame_height = (vf->type & VIDTYPE_COMPRESS) ?
++		vf->compHeight : vf->height;
++	/* Progressive 4:2:0 only: every other frame keeps the driver's values */
++	sited = !(type & VIDTYPE_TYPEMASK) && !is_mvc && !is_dovi_tv_on() &&
++		!(type & (VIDTYPE_VIU_422 | VIDTYPE_VIU_444 | VIDTYPE_RGB_444));
++
+ 	pr_debug("%s for vd%d %p, type:0x%x, flag:%x\n",
+ 		 __func__, layer->layer_id, vf, type, vf->flag);
+ 	if (cur_dev->display_module != C3_DISPLAY_MODULE) {
+@@ -2364,6 +2443,8 @@
+ 		     !(type & VIDTYPE_TYPEMASK)))
+ 			r |= VFORMATTER_ALWAYS_RPT |
+ 				(0x0 << VFORMATTER_INIPHASE_BIT);
++		else if (sited)
++			r |= vsiting;
+ 		else
+ 			r |= VFORMATTER_RPTLINE0_EN |
+ 				(0xc << VFORMATTER_INIPHASE_BIT);
+@@ -2706,6 +2787,9 @@
+ 			else
+ 				vini_phase =
+ 					(0xa << VFORMATTER_INIPHASE_BIT);
++		} else if (sited) {
++			vrepeat = 0;
++			vini_phase = vsiting;
+ 		}
+ 		vformatter |= (vphase | vini_phase | vrepeat);
+ 
+@@ -2968,8 +3052,7 @@
+ 				(0x0 << VFORMATTER_INIPHASE_BIT);
+ 		else if (is_amdv_on()) /* stb case */
+ 			r |= HFORMATTER_REPEAT |
+-				VFORMATTER_RPTLINE0_EN |
+-				(0xc << VFORMATTER_INIPHASE_BIT);
++				el_chroma_vsiting(vf);
+ 		else
+ 			r |= HFORMATTER_RRT_PIXEL0 |
+ 				VFORMATTER_RPTLINE0_EN |
+@@ -3207,6 +3290,10 @@
+ 			else
+ 				vini_phase =
+ 					(0xa << VFORMATTER_INIPHASE_BIT);
++		} else if (is_amdv_on() && !(type & VIDTYPE_VIU_422)) {
++			/* EL, positioned with the BL */
++			vrepeat = 0;
++			vini_phase = el_chroma_vsiting(vf);
+ 		}
+ 		vformatter |= (vphase | vini_phase | vrepeat);
+ 

@@ -6,7 +6,7 @@ a Marantz AVR silent: it read "2-channel" and played nothing while the
 HDFury between them still read HBR bitstream on both sides and the AM9 Pro
 kept sending (aud_mute 0, CT_DTS_HD set). Only power-cycling the AVR (an
 HPD replug, so a fresh audio setup) brought the sound back. Seen three
-times out of three at Staten.
+times out of three.
 
 Every skip restarts the ALSA stream. The prepare muted the samples and
 switched ACR off; the notify that follows carried the same format and

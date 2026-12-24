@@ -38,7 +38,7 @@ PKG_TOOLCHAIN="manual"
 # NOT the timezone: the theater overlay's symphony-timezone sets it from the
 # site's registry (symphony:timezone), else an internet lookup, and writes
 # /storage/.cache/timezone for tz-data on the next boot. A zone baked in
-# here put staten's box on Seattle time (2026-11-29). tz-data stays
+# here put a box on another site's time (2026-11-29). tz-data stays
 # ordered after usercache so it reads that file.
 #
 # Also: Kodi restarted

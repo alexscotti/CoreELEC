@@ -215,3 +215,11 @@ drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:			  (chroma_dnsmp_h << 2) |:1
 
 # --- 9027: no dejaggy filter on a picture shown at its own size ---------------
 drivers/media/video_sink/video_safa.c:		(hsize_out > hsize_in || vsize_out > vsize_in) &&:1
+
+# --- 0020: standard DV out in the film's own colour format --------------------
+drivers/media/enhancement/amdolby_vision/amdv_hw.c:module_param(dolby_vision_tunnel_film, uint, 0664);:1
+drivers/media/enhancement/amdolby_vision/amdv_hw.c:	if (tunnel_film_pending)	/* the film's own format: compose only */:1
+drivers/media/enhancement/amdolby_vision/amdv_hw.c:		if (tunnel_film_pending && multi_dv_mode) {:1
+drivers/media/enhancement/amdolby_vision/amdv.c:				film_patch(&new_m_dovi_setting, film, film_size, reversed_meta_buffer, flag);:1
+drivers/media/enhancement/amdolby_vision/amdv.c:		combo_meta_buffer[FILM_MD_CHROMA] = 1;	/* the tunnel is 4:2:2 */:1
+drivers/media/enhancement/amdolby_vision/amdv_film.h:#define FILM_FRAME_FMT2 0x07ffffff:1

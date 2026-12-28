@@ -1,0 +1,580 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: amdv: standard Dolby Vision out in the film's own colour format
+
+Standard ("TV-led") Dolby Vision leaves this box converted twice: core 1
+takes the composed picture to light and back into the module's working
+space, and core 3 takes that to the tunnel's I P T.
+dolby_vision_tunnel_direct (0019) removed the second. With
+dolby_vision_tunnel_film set as well (0 by default) the first goes too:
+core 1 composes only (its colour conversion and curves bypassed, its input
+stage told not to expand the range), core 3 packs only, and the metadata
+carries the film's own matrices, offsets and signal description, so the
+tunnel holds the film's own samples: Y Cb Cr for a profile 7 or 8 title,
+I P T for profile 5. Graphics are blended in ahead of core 3, so core 2's
+two matrices and its curves are remade for the film's format.
+
+The method and the core 2 arithmetic are pannal's
+(pannal/linux-amlogic#43, for the S922X on the 4.9 kernel); amdv_film.h is
+that code adapted to this driver. This chip's module hands core 3 another
+lms than the tunnel's, so core 3's second matrix is part of the graphics
+matrix here (their "newer" library case).
+
+Measured on an AM9 Pro (S928X) into a SymphonyVP, 2026-12-28, a chart of
+196 flat patches (profile 8.1), the frames read from the receiver's memory
+and compared with the clip's own base layer, with the same registers
+written by hand: luma equal on every patch; Cb 0.37 and Cr 0.48 of a 12-bit
+code low on average (core 1's input values 0x00100100, 0x07ffffff, 0x7ff;
+pannal's 0x7fe for the S922X reads half a code high here). With the bypass
+alone the range was still expanded (every sample scaled by 4096/3504).
+
+The module's own values go back into the setting before it runs again; a
+change of mode writes every core register and curve; the module's way is
+kept for a header with another transfer function, depth or range, for
+matrices that cannot be inverted and when the metadata cannot be made.
+
+Only for a display that reads the metadata's matrices and offsets
+(SymphonyVP from 2a8c7b7). Nothing in the kernel turns it on.
+
+diff -ruN a/drivers/media/enhancement/amdolby_vision/amdv.c b/drivers/media/enhancement/amdolby_vision/amdv.c
+--- a/drivers/media/enhancement/amdolby_vision/amdv.c	2026-12-28 07:05:18
++++ b/drivers/media/enhancement/amdolby_vision/amdv.c	2026-12-28 07:07:25
+@@ -11408,29 +11408,35 @@
+ }
+ 
+ // replace core register format meta levels in core_meta with orig meta from source.
+-static void source_meta_copy(
++#include "amdv_film.h"
++
++/* source_header: the signal is also described with the source's own matrices,
++ * offsets and fields (the film's own format, amdv_film.h). False when the
++ * metadata could not be made. */
++static bool source_meta_copy(
+ 	unsigned char* orig_meta_buffer,
+ 	size_t orig_meta_size,
+-	struct md_reg_ipcore3 *core_meta)
++	struct md_reg_ipcore3 *core_meta,
++	bool source_header)
+ {
+ 	size_t reversed_meta_size = 0;
+ 
+ 	if (!orig_meta_buffer || !core_meta) {
+ 		pr_err("source_meta_copy: Invalid input parameters (null pointers)\n");
+-		return;
++		return false;
+ 	}
+ 
+ 	// Check if orig_meta_size is valid and includes num_ext_blocks
+ 	if (orig_meta_size < ETSI_META_OFFSET + 1) {
+ 		pr_err("source_meta_copy: Invalid orig_meta_size (%zu) < ETSI_META_OFFSET (%d)\n", orig_meta_size, ETSI_META_OFFSET);
+-		return;
++		return false;
+ 	}
+ 
+ 	// reverse the metadata formatting from register format back to ETSI format.
+ 	reversed_meta_size = reverse_dv_meta(reversed_meta_buffer, core_meta);
+ 	if (reversed_meta_size == 0) {
+ 		pr_err("source_meta_copy: Could not reverse dv metadata.\n");
+-		return;
++		return false;
+ 	}
+ 
+ 	if ((debug_dolby & 4) && dump_enable)
+@@ -11438,6 +11444,11 @@
+ 
+ 	// Copy DM meta up to but excluding num_ext_blocks
+ 	memcpy(combo_meta_buffer, reversed_meta_buffer, ETSI_META_OFFSET);
++	if (source_header && orig_meta_size >= FILM_MD_SIZE) {
++		memcpy(combo_meta_buffer + FILM_MD_YCC2RGB, orig_meta_buffer + FILM_MD_YCC2RGB,
++		       FILM_MD_MIN_PQ - FILM_MD_YCC2RGB);
++		combo_meta_buffer[FILM_MD_CHROMA] = 1;	/* the tunnel is 4:2:2 */
++	}
+ 
+ 	// Copy num_ext_blocks + extension metadata blocks from source
+ 	memcpy(combo_meta_buffer + ETSI_META_OFFSET, orig_meta_buffer + ETSI_META_OFFSET, orig_meta_size - ETSI_META_OFFSET);
+@@ -11446,7 +11457,7 @@
+ 		dump_buffer("combined metadata", combo_meta_buffer, orig_meta_size);
+ 
+ 	// push back into the core format raw_metadata.
+-	prepare_dv_meta(core_meta, combo_meta_buffer, orig_meta_size);
++	return prepare_dv_meta(core_meta, combo_meta_buffer, orig_meta_size) > 0;
+ }
+ 
+ /*vf: display on vd1, vf_2: dislpay on vd2*/
+@@ -11819,13 +11830,30 @@
+ 		if ((debug_dolby & 4) && dump_enable_f(inst_id_1))
+ 			dump_buffer("original md_buf", new_m_dovi_setting.input[0].in_md, new_m_dovi_setting.input[0].in_md_size);
+ 
++		film_restore(&new_m_dovi_setting);
+ 		flag = p_funcs_stb->multi_control_path(&new_m_dovi_setting);
+ 
+ 		// Override the dovi.ko metadata levels with the original from source
+ 		if (dst_format == FORMAT_DOVI &&
+ 		    new_m_dovi_setting.input[0].src_format == FORMAT_DOVI &&
+-		    dolby_vision_ll_policy == DOLBY_VISION_LL_DISABLE)
+-			source_meta_copy(new_m_dovi_setting.input[0].in_md, new_m_dovi_setting.input[0].in_md_size, &new_m_dovi_setting.md_reg3);
++		    dolby_vision_ll_policy == DOLBY_VISION_LL_DISABLE) {
++			unsigned char *film = (unsigned char *)new_m_dovi_setting.input[0].in_md;
++			int film_size = new_m_dovi_setting.input[0].in_md_size;
++			/* the film's own format (amdv_film.h): the setting remade
++			 * for it, then the film's header sent with it */
++			bool film_format = flag >= 0 && film &&
++				reverse_dv_meta(reversed_meta_buffer, &new_m_dovi_setting.md_reg3) &&
++				film_patch(&new_m_dovi_setting, film, film_size, reversed_meta_buffer, flag);
++
++			if (!source_meta_copy(film, film_size, &new_m_dovi_setting.md_reg3, film_format) &&
++			    film_format) {
++				/* the display would decode the film's format as the module's */
++				film_restore(&new_m_dovi_setting);
++				tunnel_film_pending = false;
++			}
++		} else {
++			tunnel_film_pending = false;
++		}
+ 	}
+ 	if (debug_dolby & 0x400) {
+ 		do_gettimeofday(&end);
+diff -ruN a/drivers/media/enhancement/amdolby_vision/amdv.h b/drivers/media/enhancement/amdolby_vision/amdv.h
+--- a/drivers/media/enhancement/amdolby_vision/amdv.h	2026-12-28 07:05:18
++++ b/drivers/media/enhancement/amdolby_vision/amdv.h	2026-12-28 07:06:42
+@@ -838,6 +838,9 @@
+ extern u32 dv_cert_graphic_width;
+ extern u32 dv_cert_graphic_height;
+ extern bool force_set_lut;
++/* amdv_hw.c: standard Dolby Vision out in the film's own format (amdv_film.h) */
++extern bool tunnel_film_pending;
++bool tunnel_film_wanted(void);
+ extern int use_target_lum_from_cfg;
+ extern s16 brightness_off[8][2];
+ extern bool disable_aoi;
+diff -ruN a/drivers/media/enhancement/amdolby_vision/amdv_film.h b/drivers/media/enhancement/amdolby_vision/amdv_film.h
+--- a/drivers/media/enhancement/amdolby_vision/amdv_film.h	1969-12-31 19:00:00
++++ b/drivers/media/enhancement/amdolby_vision/amdv_film.h	2026-12-28 07:07:25
+@@ -0,0 +1,325 @@
++/* SPDX-License-Identifier: (GPL-2.0+ OR MIT) */
++/*
++ * Standard ("TV-led") Dolby Vision out in the film's own colour format
++ * (Symphony; dolby_vision_tunnel_film in amdv_hw.c).
++ *
++ * The Dolby module has core 1 take the composed picture to light and back
++ * into its working space, and core 3 take that to the tunnel's I P T. With
++ * dolby_vision_tunnel_direct core 3 only packs. Here core 1 only composes
++ * as well (its colour conversion and its curves bypassed, its input stage
++ * told not to expand the range), so the tunnel carries the film's own
++ * samples, Y Cb Cr for a profile 7 or 8 title, and the metadata carries the
++ * film's own matrices, offsets and signal description for the display to
++ * decode them with. Graphics are blended in ahead of core 3, so core 2 has to
++ * make the film's format too: its two matrices and its curves are remade.
++ *
++ * The method, the core 2 arithmetic and the form of the core 1 input values
++ * are pannal's (pannal/linux-amlogic#43, "Add display-led DV in the film's
++ * own format", for the S922X on the 4.9 kernel), adapted to this driver. The
++ * core 1 input values for this chip were measured on an AM9 Pro (S928X,
++ * 2026-12-28, a chart of 196 patches, the frames a receiver stored against
++ * the clip's own base layer): luma equal on every patch, Cb 0.37 and Cr 0.48
++ * of a 12-bit code low on average.
++ *
++ * Only for a display that reads the metadata's matrices and offsets.
++ */
++#ifndef AMDV_FILM_H
++#define AMDV_FILM_H
++
++#include <linux/math64.h>
++
++#define FILM_Q 24		/* fixed point of the matrices in this file */
++/* the module's flags for the graphics curves (amdv_hw.c's CP_FLAG_*_TC2) */
++#define FILM_CP_CHANGE_TC2 0x000200
++#define FILM_CP_CONST_TC2 0x200000
++#define FILM_LUT_SAMPLES 512	/* each curve: 256 words, two 15-bit samples */
++
++/* the 71-byte display management header (ETSI GS CCM 001), big endian */
++#define FILM_MD_YCC2RGB 2	/* 9 x s16, 1/8192 */
++#define FILM_MD_OFFSET 20	/* 3 x u32, 1/2^28 */
++#define FILM_MD_RGB2LMS 32	/* 9 x s16, 1/16384 */
++#define FILM_MD_EOTF 50		/* u16, then 8 bytes of parameters */
++#define FILM_MD_DEPTH 60
++#define FILM_MD_SPACE 61	/* 0 YCC, 2 IPT */
++#define FILM_MD_CHROMA 62	/* 0 4:2:0, 1 4:2:2 */
++#define FILM_MD_RANGE 63
++#define FILM_MD_MIN_PQ 64	/* the first byte after the signal description */
++#define FILM_MD_SIZE 71
++
++/* Core 1's input stage with both bypasses on: no range expansion, and the
++ * codes the chip takes off put back (S928X; see the head of this file). */
++#define FILM_FRAME_FMT1 0x00100100
++#define FILM_FRAME_FMT2 0x07ffffff
++#define FILM_PIXEL_DEF 0x000007ff
++
++static u32 film_be16(const u8 *p)
++{
++	return ((u32)p[0] << 8) | p[1];
++}
++
++static u32 film_be32(const u8 *p)
++{
++	return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
++}
++
++/* A header this file knows how to send on: PQ, 12 bits, 4:2:0, the range
++ * flag set, Y Cb Cr or I P T with the offsets that go with it. */
++static bool film_header_ok(const u8 *md)
++{
++	u8 space = md[FILM_MD_SPACE];
++	int i;
++
++	if (film_be16(md + FILM_MD_EOTF) != 0xffff)
++		return false;
++	for (i = 0; i < 8; i++)
++		if (md[FILM_MD_EOTF + 2 + i])
++			return false;
++	return md[FILM_MD_DEPTH] == 12 && md[FILM_MD_CHROMA] == 0 &&
++		md[FILM_MD_RANGE] == 1 && (space == 0 || space == 2) &&
++		film_be32(md + FILM_MD_OFFSET) == (space ? 0 : 1 << 24) &&
++		film_be32(md + FILM_MD_OFFSET + 4) == 1 << 27 &&
++		film_be32(md + FILM_MD_OFFSET + 8) == 1 << 27;
++}
++
++static void film_md_matrix(const u8 *md, int pos, int bits, s64 m[9])
++{
++	int i;
++
++	for (i = 0; i < 9; i++)
++		m[i] = (s64)(s16)film_be16(md + pos + i * 2) * (1 << (FILM_Q - bits));
++}
++
++/* The inverse of a header matrix; false when it is close to singular. */
++static bool film_md_inverse(const u8 *md, int pos, int bits, s64 m[9])
++{
++	s64 c[9], det;
++	int i, j;
++
++	for (i = 0; i < 9; i++)
++		c[i] = (s16)film_be16(md + pos + i * 2);
++	det = c[0] * (c[4] * c[8] - c[5] * c[7]) -
++	      c[1] * (c[3] * c[8] - c[5] * c[6]) +
++	      c[2] * (c[3] * c[7] - c[4] * c[6]);
++	if ((det < 0 ? -det : det) < 1LL << (3 * bits - 8))
++		return false;
++	for (i = 0; i < 3; i++)
++		for (j = 0; j < 3; j++) {
++			int r1 = (j + 1) % 3, r2 = (j + 2) % 3;
++			int c1 = (i + 1) % 3, c2 = (i + 2) % 3;
++			s64 cof = c[r1 * 3 + c1] * c[r2 * 3 + c2] -
++				  c[r1 * 3 + c2] * c[r2 * 3 + c1];
++
++			/* |cof| <= 2^31: cof * 2^(bits + Q) / det without overflow */
++			m[i * 3 + j] = div64_s64(cof * (1LL << 31),
++						 det >> (bits + FILM_Q - 31));
++			if (m[i * 3 + j] >= 16LL << FILM_Q ||
++			    m[i * 3 + j] <= -(16LL << FILM_Q))
++				return false;
++		}
++	return true;
++}
++
++/* Core registers: s16 pairs, the low half first; the last word is the ninth
++ * coefficient and, in its high half, the number of fraction bits. */
++static bool film_unpack(const u32 *reg, s64 m[9])
++{
++	u32 shift = reg[4] >> 16;
++	int i;
++
++	if (shift > 15)
++		return false;
++	for (i = 0; i < 9; i++)
++		m[i] = (s64)(s16)(reg[i / 2] >> (i & 1 ? 16 : 0)) *
++			(1 << (FILM_Q - shift));
++	return true;
++}
++
++static bool film_pack(u32 *reg, const s64 m[9])
++{
++	s64 peak = 0;
++	int shift, i;
++
++	for (i = 0; i < 9; i++)
++		peak = max_t(s64, peak, m[i] < 0 ? -m[i] : m[i]);
++	for (shift = 15; shift >= 10; shift--)
++		if (peak >> (FILM_Q - shift) < 32767)
++			break;
++	if (shift < 10)
++		return false;
++	memset(reg, 0, 5 * sizeof(*reg));
++	for (i = 0; i < 9; i++) {
++		s64 v = (m[i] + (1 << (FILM_Q - shift - 1))) >> (FILM_Q - shift);
++
++		reg[i / 2] |= (u32)(u16)v << (i & 1 ? 16 : 0);
++	}
++	reg[4] |= (u32)shift << 16;
++	return true;
++}
++
++static void film_mul(const s64 a[9], const s64 b[9], s64 out[9])
++{
++	s64 t[9];
++	int i, j;
++
++	for (i = 0; i < 3; i++)
++		for (j = 0; j < 3; j++)
++			t[i * 3 + j] = (a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] +
++				a[i * 3 + 2] * b[6 + j] +
++				(1 << (FILM_Q - 1))) >> FILM_Q;
++	memcpy(out, t, sizeof(t));
++}
++
++/*
++ * Graphics in the film's format. The display works out
++ *   lms = film_lms * pq_to_light(film_ycc2rgb * (code - offset))
++ * and has to arrive at the lms the module's registers and header give, so
++ *   rgb to lms  = inv(film_lms) * lib_lms * core 3's b2a * core 2's a2b
++ *   lms to code = inv(film_ycc2rgb)
++ * (core 3's b2a: this chip's module hands core 3 another lms, which that
++ * matrix converts; dolby_vision_tunnel_direct folds it into the metadata.)
++ * *white: the luma of PQ 1.0, the scale of the brightness curve.
++ */
++static bool film_core2_matrices(struct dm_reg_ipcore2 *reg2,
++				const struct dm_reg_ipcore3 *reg3,
++				const u8 *film, const u8 *lib, s64 *white)
++{
++	s64 m[9], t[9], c2d[9];
++
++	if (!film_md_inverse(film, FILM_MD_YCC2RGB, 13, c2d) ||
++	    !film_md_inverse(film, FILM_MD_RGB2LMS, 14, m))
++		return false;
++	film_md_matrix(lib, FILM_MD_RGB2LMS, 14, t);
++	film_mul(m, t, m);
++	if (!film_unpack(&reg3->b2a_coeff1, t))
++		return false;
++	film_mul(m, t, m);
++	if (!film_unpack(&reg2->a2b_coeff1, t))
++		return false;
++	film_mul(m, t, m);
++	*white = c2d[0] + c2d[1] + c2d[2];
++	/* 219/256 for YCC and 1 for IPT; room left for other films */
++	if (*white < 1LL << (FILM_Q - 1) || *white > 9LL << (FILM_Q - 3))
++		return false;
++	return film_pack(&reg2->a2b_coeff1, m) &&
++		film_pack(&reg2->c2d_coeff1, c2d);
++}
++
++/* One curve read at index * step / 2^Q, as index-scaled samples. */
++static s64 film_lut_read(const u32 *lut, int i, s64 step)
++{
++	s64 pos = min_t(s64, i * step, (s64)(FILM_LUT_SAMPLES - 1) << FILM_Q);
++	int n = pos >> FILM_Q, next = min_t(int, n + 1, FILM_LUT_SAMPLES - 1);
++	s64 a = (lut[n / 2] >> (n & 1 ? 15 : 0)) & 0x7fff;
++	s64 b = (lut[next / 2] >> (next & 1 ? 15 : 0)) & 0x7fff;
++
++	return (a << FILM_Q) + (b - a) * (pos & ((1 << FILM_Q) - 1));
++}
++
++static void film_lut_map(u32 *out, const u32 *in, s64 step, s64 gain, u32 offset)
++{
++	int i;
++
++	for (i = 0; i < FILM_LUT_SAMPLES; i++) {
++		s64 v = ((film_lut_read(in, i, step) >> 8) * (gain >> 8) +
++			 (1LL << (2 * FILM_Q - 17))) >> (2 * FILM_Q - 16);
++
++		if (!(i & 1))
++			out[i / 2] = 0;
++		out[i / 2] |= (u32)min_t(s64, v + offset, 0x7fff) << (i & 1 ? 15 : 0);
++	}
++}
++
++/*
++ * Behind the matrices core 2 works out, from intensity I and saturation S,
++ *   I' = tm_i[I] * tm_s[S],  chroma' = chroma * sm_i[I] * sm_s[S]
++ * In the film's luma a grey of intensity I is white * I, plus the offset on
++ * the output. Saturation has no exact counterpart; the ratios are the ones
++ * pannal fitted to a chart of saturated graphics colours (YCC chroma is
++ * smaller than IPT's).
++ */
++static void film_core2_lut(struct dm_lut_ipcore *out,
++			   const struct dm_lut_ipcore *in, s64 white,
++			   u32 offset, bool ipt)
++{
++	const s64 one = 1LL << FILM_Q;
++	s64 step_i = div64_s64(one * one, white);
++	s64 step_s = !ipt ? one * 4 / 3 : one * 3 / 4;
++
++	film_lut_map(out->tm_lut_i, in->tm_lut_i, step_i, white, offset);
++	film_lut_map(out->tm_lut_s, in->tm_lut_s, step_s, one, 0);
++	film_lut_map(out->sm_lut_i, in->sm_lut_i, step_i, one, 0);
++	film_lut_map(out->sm_lut_s, in->sm_lut_s, step_s, one, 0);
++	memcpy(out->g_2_l, in->g_2_l, sizeof(out->g_2_l));
++}
++
++/* What the module returned, behind the values film_patch() put in. */
++static bool film_patched;
++static u32 film_lib_fmt[3];
++static struct dm_reg_ipcore2 film_lib_reg2;
++static struct dm_lut_ipcore film_lib_lut2;	/* the last valid graphics curves */
++static bool film_lib_lut2_valid;
++static bool film_lib_lut2_kept;		/* the module says to keep the last ones */
++
++/* Before the module runs again: it may leave alone what it has not changed. */
++static void film_restore(struct m_dovi_setting_s *s)
++{
++	if (!film_patched)
++		return;
++	s->core1[0].dm_reg.frame_fmt1 = film_lib_fmt[0];
++	s->core1[0].dm_reg.frame_fmt2 = film_lib_fmt[1];
++	s->core1[0].dm_reg.frame_pixel_def = film_lib_fmt[2];
++	s->dm_reg2 = film_lib_reg2;
++	if (film_lib_lut2_valid)
++		s->dm_lut2 = film_lib_lut2;
++	film_patched = false;
++}
++
++/*
++ * After the module filled the setting. `film`: the film's own metadata
++ * (`size` bytes); `lib`: the module's header for the tunnel. True when the
++ * setting now makes the film's format: the caller then sends the film's
++ * header (source_meta_copy) and amdv_hw.c, told by tunnel_film_pending, has
++ * core 1 compose only and core 3 pack only.
++ */
++static bool film_patch(struct m_dovi_setting_s *s, const u8 *film, int size,
++		       const u8 *lib, int flag)
++{
++	struct dm_reg_ipcore2 reg2 = s->dm_reg2;
++	bool wanted = tunnel_film_wanted() && !s->dovi_ll_enable && !s->diagnostic_enable &&
++		s->input[0].src_format == FORMAT_DOVI && s->dst_format == FORMAT_DOVI;
++	s64 white = 0;
++
++	tunnel_film_pending = false;
++	/* From CONST_TC2 until the next CHANGE_TC2 the module's graphics curves
++	 * are not valid: its last valid ones are the ones to remake. */
++	if (flag & FILM_CP_CONST_TC2)
++		film_lib_lut2_kept = true;
++	else if (flag & FILM_CP_CHANGE_TC2)
++		film_lib_lut2_kept = false;
++	if (!film_lib_lut2_kept) {
++		film_lib_lut2 = s->dm_lut2;
++		film_lib_lut2_valid = true;
++	}
++	if (!wanted || !film || !lib || size < FILM_MD_SIZE || !film_lib_lut2_valid ||
++	    !film_header_ok(film) ||
++	    !film_core2_matrices(&reg2, &s->dm_reg3, film, lib, &white))
++		return false;
++
++	film_lib_fmt[0] = s->core1[0].dm_reg.frame_fmt1;
++	film_lib_fmt[1] = s->core1[0].dm_reg.frame_fmt2;
++	film_lib_fmt[2] = s->core1[0].dm_reg.frame_pixel_def;
++	film_lib_reg2 = s->dm_reg2;
++	film_patched = true;
++
++	s->dm_reg2 = reg2;
++	s->core1[0].dm_reg.frame_fmt1 = FILM_FRAME_FMT1;
++	s->core1[0].dm_reg.frame_fmt2 = FILM_FRAME_FMT2;
++	s->core1[0].dm_reg.frame_pixel_def = FILM_PIXEL_DEF;
++	film_core2_lut(&s->dm_lut2, &film_lib_lut2, white,
++		       film_be32(film + FILM_MD_OFFSET) >> 16,
++		       film[FILM_MD_SPACE] == 2);
++	tunnel_film_pending = true;
++	return true;
++}
++
++#endif
+diff -ruN a/drivers/media/enhancement/amdolby_vision/amdv_hw.c b/drivers/media/enhancement/amdolby_vision/amdv_hw.c
+--- a/drivers/media/enhancement/amdolby_vision/amdv_hw.c	2026-12-28 07:05:18
++++ b/drivers/media/enhancement/amdolby_vision/amdv_hw.c	2026-12-28 07:06:42
+@@ -141,6 +141,35 @@
+ MODULE_PARM_DESC(dolby_vision_tunnel_direct_on, "\n dolby_vision_tunnel_direct in force\n");
+ /* the frame being programmed goes out direct (set by apply_stb_core_settings) */
+ static bool core3_tunnel_direct;
++
++/* Standard Dolby Vision out in the film's own colour format (amdv_film.h has
++ * the whole of it). With dolby_vision_tunnel_direct and this both set, a
++ * Dolby Vision title is sent as its own samples (Y Cb Cr for profile 7 and
++ * 8, I P T for profile 5) with its own matrices and offsets in the metadata:
++ * core 1 composes only, core 3 packs only, core 2 makes the graphics in that
++ * format. 0 by default; only for a display that reads the metadata's
++ * matrices and offsets (SymphonyVP from 2a8c7b7). dolby_vision_tunnel_film_on
++ * reads 1 while it is in force.
++ */
++static unsigned int dolby_vision_tunnel_film;
++module_param(dolby_vision_tunnel_film, uint, 0664);
++MODULE_PARM_DESC(dolby_vision_tunnel_film, "\n standard dv out in the film's own colour format (with dolby_vision_tunnel_direct)\n");
++static unsigned int dolby_vision_tunnel_film_on;
++module_param(dolby_vision_tunnel_film_on, uint, 0444);
++MODULE_PARM_DESC(dolby_vision_tunnel_film_on, "\n dolby_vision_tunnel_film in force\n");
++bool tunnel_film_pending;	/* amdv.c: the setting being applied makes the film's format */
++static bool tunnel_film_applied;	/* the cores were last set for it */
++
++/* Whether the output could carry the film's format now (amdv.c asks before
++ * it remakes a setting for it). */
++bool tunnel_film_wanted(void)
++{
++	return dolby_vision_tunnel_film && dolby_vision_tunnel_direct &&
++	       multi_dv_mode && !operate_mode && is_aml_s5() &&
++	       dolby_vision_ll_policy == DOLBY_VISION_LL_DISABLE &&
++	       dolby_vision_mode == AMDV_OUTPUT_MODE_IPT_TUNNEL &&
++	       !(dolby_vision_flags & (FLAG_CERTIFICATION | FLAG_BYPASS_CSC | FLAG_BYPASS_CVM));
++}
+ #define TUNNEL_MD_M1 2		/* the display metadata's first matrix: 9 x s16, 8192 as one */
+ #define TUNNEL_MD_M2 32		/* its second: 9 x s16, 16384 as one */
+ bool force_bypass_from_prebld_to_vadj1;/* t3/t5w, 1d93 bit0 -> 1d26 bit8*/
+@@ -1792,6 +1821,8 @@
+ 		bypass_flag |= 1 << 2;
+ 	if (need_skip_cvm(0))
+ 		bypass_flag |= 1 << 2;
++	if (tunnel_film_pending)	/* the film's own format: compose only */
++		bypass_flag |= (1 << 1) | (1 << 2);
+ 	if (el_41_mode)
+ 		bypass_flag |= 1 << 3;
+ 
+@@ -3669,6 +3700,14 @@
+ 			v_size[i] = 0;
+ 	}
+ 
++	/* The film's own format goes on or off: picture, graphics, packing and
++	 * metadata switch together, and every register and curve is written. */
++	if ((tunnel_film_pending && multi_dv_mode) != tunnel_film_applied) {
++		mask |= 7;
++		reset_core1a = true;
++		force_set_lut = true;
++	}
++
+ 	if (stb_core_setting_update_flag != update_flag_more &&
+ 	    (debug_dolby & 2))
+ 		pr_dv_dbg
+@@ -3826,8 +3865,11 @@
+ 				stb_core2_const_flag = false;
+ 		}
+ 
+-		/* revert the core2 lut as last corret one when const case */
+-		if (stb_core2_const_flag)
++		/* revert the core2 lut as last corret one when const case
++		 * (not for the film's format, in or out of it: amdv_film.h keeps
++		 * the module's last valid curves and remakes them itself)
++		 */
++		if (stb_core2_const_flag && !tunnel_film_pending && !tunnel_film_applied)
+ 			memcpy(p_dm_lut2,
+ 			       p_dm_lut2_last,
+ 			       sizeof(struct dm_lut_ipcore));
+@@ -3896,7 +3938,11 @@
+ 
+ 		raw_md = p_md_reg3->raw_metadata;
+ 		core3_tunnel_direct = false;
+-		if (dolby_vision_tunnel_direct && multi_dv_mode && !operate_mode &&
++		if (tunnel_film_pending && multi_dv_mode) {
++			/* the film's own format: core 3 packs, and the metadata
++			 * already carries the film's header (amdv.c) */
++			core3_tunnel_direct = true;
++		} else if (dolby_vision_tunnel_direct && multi_dv_mode && !operate_mode &&
+ 		    dolby_vision_ll_policy == DOLBY_VISION_LL_DISABLE &&
+ 		    dolby_vision_mode == AMDV_OUTPUT_MODE_IPT_TUNNEL &&
+ 		    !dovi_ll_enable && !diagnostic_enable &&
+@@ -3910,6 +3956,12 @@
+ 				core3_tunnel_direct ? "tunnels its input (tunnel_direct)" : "converts");
+ 			dolby_vision_tunnel_direct_on = core3_tunnel_direct;
+ 		}
++		if (dolby_vision_tunnel_film_on != (tunnel_film_pending && multi_dv_mode)) {
++			dolby_vision_tunnel_film_on = tunnel_film_pending && multi_dv_mode;
++			pr_info("amdv: standard dv out: %s\n", dolby_vision_tunnel_film_on ?
++				"the film's own format (tunnel_film)" : "the module's format");
++		}
++		tunnel_film_applied = tunnel_film_pending && multi_dv_mode;
+ 
+ 		for (i = 0; i < core3_slice_info.vpp0_post_info.slice_num; i++)
+ 			dv_core3_set

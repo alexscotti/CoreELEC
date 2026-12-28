@@ -21,7 +21,10 @@ While paired:
     the value put back to its settings file. A setting the user changes meanwhile is theirs: it is
     left alone and not put back.
   - the direct Dolby Vision tunnel is held on with a lease (the box's web
-    server, POST /dolby_vision_tunnel) when the processor asks for it.
+    server, POST /dolby_vision_tunnel) when the processor asks for it, and
+    with it the film's own colour format when the processor asks for that
+    (its hint dolby_vision_film: the picture as the film holds it, Y Cb Cr
+    for most titles, with the film's own matrices in the metadata).
   - the processor is told so every few seconds (POST /api/source/follow), and
     its Dashboard shows this box as the source, paired.
   - the part of the frame the processor puts on the screen (its `visible`
@@ -305,6 +308,7 @@ class Pair:
         self.enabled = True             # the Kodi setting, as last read
         self.spd_ok = False
         self.tunnel = False             # this service holds the direct tunnel on
+        self.film = False               # ... with the film's own colour format
         self.visible = None             # the visible file's text now
         self.journal = self._load_journal()
         self.listener = None
@@ -365,7 +369,7 @@ class Pair:
                   'since': self.since, 'enabled': self.enabled, 'name': self.token,
                   'can_name_itself': self.spd_ok, 'hints': self.hints,
                   'settings': {k: v for k, v in self.journal.items()},
-                  'dolby_vision_direct': self.tunnel,
+                  'dolby_vision_direct': self.tunnel, 'dolby_vision_film': self.film,
                   'visible': self.visible.split() if self.visible else None}
         self._write('state.json', json.dumps(st) + '\n')
 
@@ -504,16 +508,21 @@ class Pair:
 
     # -- the direct Dolby Vision tunnel
 
-    def set_tunnel(self, on):
+    def set_tunnel(self, on, film=False):
+        """The direct tunnel held on (a lease), and with `film` the picture
+        in the film's own colour format, for a processor that asks for it."""
         if on:
-            r = self.fetch(self.webui + '/dolby_vision_tunnel', {'direct': True, 'lease_s': TUNNEL_LEASE_S})
+            r = self.fetch(self.webui + '/dolby_vision_tunnel',
+                           {'direct': True, 'film': bool(film), 'lease_s': TUNNEL_LEASE_S})
             held = isinstance(r, dict)
-            if held != self.tunnel:
-                log('direct Dolby Vision tunnel ' + ('asked for' if held else 'not available'))
-            self.tunnel = held
+            got_film = held and bool(r.get('film'))
+            if held != self.tunnel or got_film != self.film:
+                log('direct Dolby Vision tunnel ' + (('asked for' + (", in the film's own format" if got_film else ''))
+                                                     if held else 'not available'))
+            self.tunnel, self.film = held, got_film
         elif self.tunnel:
             self.fetch(self.webui + '/dolby_vision_tunnel', {'direct': False})
-            self.tunnel = False
+            self.tunnel, self.film = False, False
             log('direct Dolby Vision tunnel let go')
 
     # -- pairing
@@ -612,7 +621,8 @@ class Pair:
                     self.hints, self.hints_at = h, now
             if self.hints:
                 self.apply_settings()
-                self.set_tunnel(bool(self.hints.get('dolby_vision_direct')))
+                self.set_tunnel(bool(self.hints.get('dolby_vision_direct')),
+                                bool(self.hints.get('dolby_vision_film')))
         self.write_state()
 
 

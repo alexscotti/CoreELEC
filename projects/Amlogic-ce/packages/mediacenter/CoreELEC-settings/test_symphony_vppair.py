@@ -162,7 +162,8 @@ class Rig:
         def fetch(url, body=None, timeout=3):
             if url.startswith('http://webui/'):
                 self.tunnel.append(body)
-                return {'direct': 1 if body['direct'] else 0, 'on': 0}
+                return {'direct': 1 if body['direct'] else 0, 'on': 0,
+                        'film': 1 if body.get('film') else 0, 'film_on': 0}
             return vppair.http_json(url, body, timeout)
 
         self.pair = vppair.Pair(self.kodi, token='CE-0123456789ab', fetch=fetch,
@@ -271,8 +272,16 @@ def test_pairing():
             with open(os.path.join(tmp, 'cache', 'journal.json')) as f:
                 j = json.load(f)
             check(j['coreelec.amlogic.hdr2sdr'] == {'was': True, 'set': False}, 'each one\'s own value is journalled')
-            check(rig.tunnel[-1] == {'direct': True, 'lease_s': 30}, 'the direct Dolby Vision tunnel is asked for with a lease')
-            check(mine.followed == [{'product': 'CE-0123456789ab', 'name': 'Symphony CoreELEC'}] and other.followed == [],
+            check(rig.tunnel[-1] == {'direct': True, 'film': False, 'lease_s': 30}, 'the direct Dolby Vision tunnel is asked for with a lease')
+            mine.hints = dict(HINTS, dolby_vision_film=True)
+            rig.tick(31)
+            check(rig.tunnel[-1] == {'direct': True, 'film': True, 'lease_s': 30} and rig.state()['dolby_vision_film'] is True,
+                  'a processor that asks for the film\'s own format gets it asked for')
+            mine.hints = dict(HINTS)
+            rig.tick(31)
+            check(rig.tunnel[-1] == {'direct': True, 'film': False, 'lease_s': 30} and rig.state()['dolby_vision_film'] is False,
+                  'and withdrawn when it no longer asks')
+            check(mine.followed and all(f == {'product': 'CE-0123456789ab', 'name': 'Symphony CoreELEC'} for f in mine.followed) and other.followed == [],
                   'the processor it feeds is told so, and no other')
             check(rig.read('visible') == '0.0000 0.1296 1.0000 0.7407\n', 'the visible file has the processor\'s rectangle')
             # an event moves it at once, without waiting for the next check

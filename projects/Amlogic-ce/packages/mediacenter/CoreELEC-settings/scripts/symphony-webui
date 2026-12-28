@@ -173,14 +173,21 @@ def dolby_vision():
                            if loaded else []}
 
 
-def dolby_vision_tunnel(direct=None):
+def dolby_vision_tunnel(direct=None, film=None):
     """The kernel's dolby_vision_tunnel_direct (standard Dolby Vision sent
     with core 3 converting nothing and the metadata's matrices rewritten to
     match: only for a display known to read them, SymphonyVP). `direct`
     given: written first. Answers {"direct": what is asked for, "on": whether
     it is in force on the picture being sent}, or None on a kernel without it.
-    Not kept over a boot: whoever knows the display asks again."""
+    Not kept over a boot: whoever knows the display asks again.
+
+    dolby_vision_tunnel_film goes with it (the picture sent in the film's own
+    colour format, with the film's own matrices and offsets in the metadata:
+    for a display that reads those too). `film` given: written; direct off
+    turns it off as well. On a kernel that has it the answer also has "film"
+    and "film_on"."""
     path = os.path.join(AMDV_PARAMS, 'dolby_vision_tunnel_direct')
+    fpath = os.path.join(AMDV_PARAMS, 'dolby_vision_tunnel_film')
     try:
         if direct is not None:
             with open(path, 'w') as f:
@@ -191,7 +198,20 @@ def dolby_vision_tunnel(direct=None):
             on = int(f.read().strip() or 0)
     except (OSError, ValueError):
         return None
-    return {'direct': 1 if want else 0, 'on': 1 if on else 0}
+    now = {'direct': 1 if want else 0, 'on': 1 if on else 0}
+    try:
+        if direct is False:
+            film = False
+        if film is not None:
+            with open(fpath, 'w') as f:
+                f.write('1' if film else '0')
+        with open(fpath) as f:
+            now['film'] = 1 if int(f.read().strip() or 0) else 0
+        with open(fpath + '_on') as f:
+            now['film_on'] = 1 if int(f.read().strip() or 0) else 0
+    except (OSError, ValueError):
+        pass                    # a kernel without it
+    return now
 
 
 VPPAIR_STATE = os.environ.get('SYM_VP_STATE', '/run/symphony-vp/state.json')
@@ -214,18 +234,19 @@ _tunnel_lock = threading.Lock()
 _tunnel_timer = None
 
 
-def tunnel_ask(direct, lease_s=None):
+def tunnel_ask(direct, lease_s=None, film=None):
     """dolby_vision_tunnel(direct), and with `lease_s` the switch goes off
     again by itself that many seconds later unless asked for again first: a
     controller that stops asking (it lost the display, or went away) leaves
     the box sending the standard picture. No lease: until asked otherwise, or
-    the next boot."""
+    the next boot. `film` (None: left as it is): the film's own colour format
+    with it; it lapses with the lease too."""
     global _tunnel_timer
     with _tunnel_lock:
         if _tunnel_timer is not None:
             _tunnel_timer.cancel()
             _tunnel_timer = None
-        now = dolby_vision_tunnel(direct)
+        now = dolby_vision_tunnel(direct, film)
         if now is not None and direct and lease_s:
             def lapse():
                 global _tunnel_timer
@@ -1082,20 +1103,20 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == '/firmware_chunk':
             return self.chunk()
         if u.path == '/dolby_vision_tunnel':
-            # {"direct": true|false, "lease_s": seconds (optional)} -> the
-            # same answer as status.json's key
+            # {"direct": true|false, "lease_s": seconds (optional), "film":
+            # true|false (optional)} -> the same answer as status.json's key
             n = int(self.headers.get('Content-Length') or 0)
             try:
                 body = json.loads(self.rfile.read(n).decode('utf-8', 'replace') or '{}')
-                want, lease = body.get('direct'), body.get('lease_s')
+                want, lease, film = body.get('direct'), body.get('lease_s'), body.get('film')
             except (ValueError, AttributeError):
-                want, lease = None, None
-            if not isinstance(want, (bool, int)) or not (
+                want, lease, film = None, None, None
+            if not isinstance(want, (bool, int)) or not (film is None or isinstance(film, bool)) or not (
                     lease is None or (isinstance(lease, (int, float)) and not isinstance(lease, bool)
                                       and 0 < lease <= TUNNEL_LEASE_MAX_S)):
-                return self.json(400, {'error': 'body: {"direct": true|false, "lease_s": 1..%d (optional)}'
-                                                % TUNNEL_LEASE_MAX_S})
-            now = tunnel_ask(bool(want), lease)
+                return self.json(400, {'error': 'body: {"direct": true|false, "lease_s": 1..%d (optional), '
+                                                '"film": true|false (optional)}' % TUNNEL_LEASE_MAX_S})
+            now = tunnel_ask(bool(want), lease, film)
             if now is None:
                 return self.json(404, {'error': 'this kernel has no dolby_vision_tunnel_direct'})
             return self.json(200, now)

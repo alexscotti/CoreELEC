@@ -52,6 +52,7 @@ class FakeVP:
         self.hints = dict(HINTS)
         self.up = True
         self.events = []
+        self.followed = []
         self.seq = 0
         self.cond = threading.Condition()
         vp = self
@@ -83,6 +84,18 @@ class FakeVP:
                 data = json.dumps(body).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'{}')
+                if self.path != '/api/source/follow' or not vp.up:
+                    self.send_error(404)
+                    return
+                vp.followed.append(body)
+                data = b'{"lease_s": 20.0}'
+                self.send_response(200)
                 self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -251,6 +264,8 @@ def test_pairing():
                 j = json.load(f)
             check(j['coreelec.amlogic.hdr2sdr'] == {'was': True, 'set': False}, 'each one\'s own value is journalled')
             check(rig.tunnel[-1] == {'direct': True, 'lease_s': 30}, 'the direct Dolby Vision tunnel is asked for with a lease')
+            check(mine.followed == [{'product': 'CE-0123456789ab', 'name': 'Symphony CoreELEC'}] and other.followed == [],
+                  'the processor it feeds is told so, and no other')
             check(rig.read('visible') == '0.0000 0.1296 1.0000 0.7407\n', 'the visible file has the processor\'s rectangle')
             # an event moves it at once, without waiting for the next check
             wait_for(lambda: rig.pair.listener and rig.pair.listener.is_alive())

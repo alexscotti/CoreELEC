@@ -21,6 +21,8 @@ While paired:
     left alone and not put back.
   - the direct Dolby Vision tunnel is held on with a lease (the box's web
     server, POST /dolby_vision_tunnel) when the processor asks for it.
+  - the processor is told so every few seconds (POST /api/source/follow), and
+    its Dashboard shows this box as the source, paired.
   - the part of the frame the processor puts on the screen (its `visible`
     event and GET /api/status geometry.visible) is written to
     /run/symphony-vp/visible, where Kodi reads it to keep subtitles and its
@@ -41,6 +43,7 @@ import urllib.error
 import urllib.request
 
 VENDOR = 'Symphony'
+PLAYER_NAME = 'Symphony CoreELEC'       # what the processor's Dashboard calls this box
 SERVICE = '_symphonyvp._tcp.local'
 RUN_DIR = os.environ.get('SYM_VP_RUN', '/run/symphony-vp')
 JOURNAL = os.environ.get('SYM_VP_JOURNAL', '/storage/.cache/symphony-vppair.json')
@@ -532,6 +535,8 @@ class Pair:
                     self.pair(hp, st)
                     break
         if self.host:
+            # tell the processor: its Dashboard shows the source as paired
+            self.fetch(base_url(self.host) + '/api/source/follow', {'product': self.token, 'name': PLAYER_NAME})
             if self.hints_at is None or now - self.hints_at >= HINTS_S:
                 h = self.fetch(base_url(self.host) + '/api/source_hints')
                 if isinstance(h, dict):

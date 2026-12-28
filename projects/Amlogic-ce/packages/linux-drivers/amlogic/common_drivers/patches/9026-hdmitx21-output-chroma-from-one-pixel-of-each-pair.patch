@@ -1,0 +1,73 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: hdmitx21: the 4:2:2 / 4:2:0 output can take its chroma from one pixel of each pair
+
+VPU_HDMI_FMT_CTRL's chroma_dnsmp_h was always 2, "use average". On the S6
+that is not the mean of the pixel pair: with Kodi's Source direct repeating
+each chroma sample (chroma_passthrough, 9017), a source whose chroma columns
+alternate 400 / 624 reached a capture of the 4:2:2 12-bit output as
+456 / 568, and a chroma step gained a sample in between (AM9 Pro, 2160p24
+HDR10 test pattern, frames read from the receiver's memory, 2026-12-27).
+The finest horizontal chroma detail arrived at half strength, so the sink
+did not get the source's own samples, which is what 9017 is for.
+
+A module parameter, chroma_dnsmp_h (0 pixel 0, 1 pixel 1, 2 average; 2 by
+default, so nothing changes until it is set), written to the register at
+once and used at every mode set on the S6 / S7D. With 0 the same pattern
+arrived as 400 / 624 and the step with no sample in between. The player
+sets 0 while it repeats the chroma samples.
+---
+ drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c | 34 ++++++++++++++++++++++-
+ 1 file changed
+
+--- a/drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c
++++ b/drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c
+@@ -4640,8 +4640,40 @@
+ 		pos += snprintf(buf + pos, len - pos, "AUDI.mode: i2s\n");
+ 	//AUDIO SAMPLE
+ 	return pos;
++}
++
++/* Symphony: how a 4:2:2 or 4:2:0 output's chroma is taken from each pixel
++ * pair (VPU_HDMI_FMT_CTRL chroma_dnsmp_h): 0 pixel 0, 1 pixel 1, 2 the
++ * chip's "average", which is the default and is not the mean of the pair: a
++ * source whose chroma columns alternate 400 / 624, sent with each sample
++ * repeated (chroma_passthrough), reached the sink as 456 / 568, half the
++ * detail, and as 400 / 624 with 0 (an AM9 Pro into a capture, 2026-12-27).
++ * A player that repeats the chroma samples sets 0, so the sink gets the
++ * source's own. Written to the register at once, and at every mode set.
++ */
++static int chroma_dnsmp_h = 2;
++
++static int chroma_dnsmp_h_set(const char *val, const struct kernel_param *kp)
++{
++	int v, ret = kstrtoint(val, 0, &v);
++
++	if (ret)
++		return ret;
++	if (v < 0 || v > 2)
++		return -EINVAL;
++	chroma_dnsmp_h = v;
++	hd21_set_reg_bits(VPU_HDMI_FMT_CTRL, v, 2, 2);
++	return 0;
+ }
++
++static const struct kernel_param_ops chroma_dnsmp_h_ops = {
++	.set = chroma_dnsmp_h_set,
++	.get = param_get_int,
++};
+ 
++module_param_cb(chroma_dnsmp_h, &chroma_dnsmp_h_ops, &chroma_dnsmp_h, 0644);
++MODULE_PARM_DESC(chroma_dnsmp_h, "4:2:2 / 4:2:0 output chroma from each pixel pair: 0 pixel 0, 1 pixel 1, 2 average");
++
+ static void vpu_hdmi_fmt_config(struct hdmitx_dev *hdev)
+ {
+ 	u32 data32;
+@@ -4695,7 +4727,7 @@
+ 		//bit[1,0] = 3 enable ycbcr2rgb
+ 		data32 = (((para->cs == HDMI_COLORSPACE_YUV420) ? 2 :
+ 			(para->cs == HDMI_COLORSPACE_YUV422) ? 1 : 0) << 0) |
+-			  (2 << 2) |
++			  (chroma_dnsmp_h << 2) |
+ 			  (0 << 4) |
+ 			  (0 << 5) |
+ 			  (0 << 6) |

@@ -208,3 +208,7 @@ drivers/media/video_sink/video_hw.c:				el_chroma_vsiting(vf);:1
 # --- 9025: the SPD InfoFrame's vendor and product set at run time -------------
 drivers/media/vout/hdmitx21/hdmi_tx_video.c:module_param_cb(spd_product, &spd_text_ops, &spd_product_kps, 0644);:1
 drivers/media/vout/hdmitx21/hdmi_tx_video.c:	if (spd_vendor[0] || spd_product[0]) {:1
+
+# --- 9026: the 4:2:2 / 4:2:0 output's chroma from one pixel of each pair ------
+drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:module_param_cb(chroma_dnsmp_h, &chroma_dnsmp_h_ops, &chroma_dnsmp_h, 0644);:1
+drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:			  (chroma_dnsmp_h << 2) |:1

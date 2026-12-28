@@ -1,0 +1,39 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: video: no dejaggy filter on a picture shown at its own size
+
+The SAFA scaler's dejaggy filter is for a picture being enlarged ("when safa
+size <= 2048 and scaler up"), but the test was size out >= size in, so on
+the S6 every picture up to 2048 wide shown 1:1 went through it: a 1080p
+film on a 1080p output (Kodi's Source direct). It mixes about 1/16 of each
+neighbouring line into every line. Measured on an AM9 Pro (2026-12-27, a
+test pattern, the box's own output captured and a receiver's stored frame
+read): single luma lines of 300 / 500 arrived as 325 / 475, a step of
+100 / 204 as 100, 107, 197, 204, and chroma was softened down the picture
+too; columns were untouched, and a 2160p picture (wider than 2048) was
+exact. With SAFA_PPS_DEJAGGY_CTRL bit 31 cleared by hand the lines arrived
+as 300 / 500.
+
+The filter is now enabled only when the picture is made larger in either
+direction, as the comment says.
+---
+ drivers/media/video_sink/video_safa.c | 8 ++++++--
+ 1 file changed
+
+--- a/drivers/media/video_sink/video_safa.c
++++ b/drivers/media/video_sink/video_safa.c
+@@ -1533,9 +1533,13 @@
+ 	vsr_top->pi_safa_hsc_ini_integer = 0x1f;
+ 	vsr_top->pi_safa_vsc_ini_integer = 0x1f;
+ 
+-	/* when safa size <= 2048 and scaler up, dejaggy_enable */
++	/* when safa size <= 2048 and scaler up, dejaggy_enable.
++	 * Symphony: up, not the same size. The test was >=, so a picture shown
++	 * 1:1 (a 1080p film on a 1080p output) went through the dejaggy filter
++	 * too: about 1/16 of each neighbouring line mixed into every line.
++	 */
+ 	if (cur_dev->dejaggy_support &&
+-		(hsize_out >= hsize_in || vsize_out >= vsize_in) &&
++		(hsize_out > hsize_in || vsize_out > vsize_in) &&
+ 		!vsr_safa->prev_en) {
+ 		if (video_is_meson_s6_cpu() && hsize_in <= 2048)
+ 			vsr_safa->dejaggy_en = true;

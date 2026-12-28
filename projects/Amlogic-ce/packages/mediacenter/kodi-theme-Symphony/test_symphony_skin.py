@@ -426,7 +426,7 @@ def test_home_is_the_background_only():
             and files["media/symphony_home.png"][:8] == b"\x89PNG\r\n\x1a\n"
             and (img.findtext("left"), img.findtext("top"),
                  img.findtext("width"), img.findtext("height"))
-            == ("0", "0", "1920", "1080")
+            == ("0", "0", "100%", "100%")
             and root.find("defaultcontrol") is None
             and b"System.Time" not in files["xml/Home.xml"]
             and b"settings" not in files["xml/Home.xml"].lower())

@@ -378,7 +378,9 @@ def osd_window_xml():
 # nothing else -- no clock, no settings button (user, 2026-11-21: the greyscale
 # notes image only). With no control on the window, OK on Home does nothing;
 # Kodi's Settings are not reached from Home. Written whole rather than patched
-# from stock, so a new Estuary's Home.xml cannot make it fail.
+# from stock, so a new Estuary's Home.xml cannot make it fail. Sized in percent:
+# in a band wider than 16:9 Kodi lays windows out wider than SKIN_W
+# (windowing/SymphonyVisible.h).
 #
 # The background ships inside the skin (HOME_BG_FILE). symphony_home.png,
 # beside this module, is the
@@ -411,14 +413,14 @@ def home_window_xml():
 \t\t<control type="image">
 \t\t\t<left>0</left>
 \t\t\t<top>0</top>
-\t\t\t<width>%(w)d</width>
-\t\t\t<height>%(h)d</height>
+\t\t\t<width>100%%</width>
+\t\t\t<height>100%%</height>
 \t\t\t<aspectratio>scale</aspectratio>
 \t\t\t<texture>%(image)s</texture>
 \t\t</control>
 \t</controls>
 </window>
-""" % {"w": SKIN_W, "h": SKIN_H, "image": HOME_IMAGE}).encode()
+""" % {"image": HOME_IMAGE}).encode()
 
 
 def patch_settings(data):

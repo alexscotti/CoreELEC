@@ -26,7 +26,8 @@ While paired:
   - the part of the frame the processor puts on the screen (its `visible`
     event and GET /api/status geometry.visible) is written to
     /run/symphony-vp/visible, where Kodi reads it to keep subtitles and its
-    GUI on that part.
+    GUI on that part; /run/symphony-vp/paired is there while paired, for
+    Kodi's skin to say so.
 
 Kodi's setting videoplayer.symphonyvp (on by default) turns all of it off.
 What it is doing is in /run/symphony-vp/state.json.
@@ -44,6 +45,7 @@ import urllib.request
 
 VENDOR = 'Symphony'
 PLAYER_NAME = 'Symphony CoreELEC'       # what the processor's Dashboard calls this box
+PROCESSOR_NAME = 'SymphonyVP'           # what Kodi's skin calls the processor
 SERVICE = '_symphonyvp._tcp.local'
 RUN_DIR = os.environ.get('SYM_VP_RUN', '/run/symphony-vp')
 JOURNAL = os.environ.get('SYM_VP_JOURNAL', '/storage/.cache/symphony-vppair.json')
@@ -467,6 +469,7 @@ class Pair:
             self.host, self.misses, self.since = hp, 0, round(time.time())
             self.hints, self.hints_at = None, None
         log('paired with %s' % base_url(hp))
+        self._write('paired', PROCESSOR_NAME + '\n')       # Kodi: its skin can say so
         self.set_visible((status.get('geometry') or {}).get('visible'))
         self.listener = threading.Thread(target=self.listen, args=(hp,), daemon=True, name='events')
         self.listener.start()
@@ -479,6 +482,7 @@ class Pair:
             self.hints, self.hints_at = None, None
         if was:
             log('no longer paired with %s (%s)' % (base_url(was), why))
+        self._write('paired', None)
         self.set_visible(None)
         self.set_tunnel(False)
         self.restore_settings()

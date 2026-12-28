@@ -190,7 +190,7 @@ def test_patch_directions():
     bottom = _anims(ET.fromstring(ks.patch_window(WINDOW, -1)))
 
     def end_for(anims, v):
-        cond = "String.IsEqual(Skin.String(symphony_inset),%d)" % v
+        cond = "String.IsEqual(Skin.String(symphony_inset),%d) + " % v + ks.NOT_PAIRED
         return next(a.get("end") for a in anims if a.get("condition") == cond)
     return (end_for(top, 140) == "0,140" and end_for(bottom, 140) == "0,-140"
             and all(a.text == "Conditional" and a.get("time") == "0"
@@ -249,7 +249,7 @@ def test_directions_per_window():
     files = ks.build(_stock())
 
     def end140(path):
-        cond = "String.IsEqual(Skin.String(symphony_inset),140)"
+        cond = "String.IsEqual(Skin.String(symphony_inset),140) + " + ks.NOT_PAIRED
         return next(a.get("end") for a in _anims(ET.fromstring(files[path]))
                     if a.get("condition") == cond)
     return (end140("xml/Custom_1109_TopBarOverlay.xml") == "0,140"
@@ -309,7 +309,7 @@ def test_select_dialog_fits_the_picture():
     about the screen centre, and only while a film is playing."""
     files = ks.build(_stock())
     anims = _anims(ET.fromstring(files["xml/DialogSelect.xml"]))
-    a140 = next(a for a in anims if a.get("condition").endswith(",140)"))
+    a140 = next(a for a in anims if a.get("condition").endswith(",140) + " + ks.NOT_PAIRED))
     return (all(a.get("effect") == "zoom" for a in anims)
             and a140.get("end") == "74.07"
             and a140.get("center") == "960,540"
@@ -381,6 +381,20 @@ def test_live_bitrates():
             and "livebitrate" not in a[1].text)
 
 
+def test_paired_with_a_video_processor():
+    """While the box feeds a SymphonyVP processor the playing format line says
+    so, and no inset applies (Kodi fits the GUI itself)."""
+    files = ks.build(_stock())
+    root = ET.fromstring(files["xml/Variables.xml"])
+    v = root.find("variable[@name='MediaVideoPropVar']").findall("value")
+    said = "$INFO[Window(Home).Property(SymphonyVP), \u2022 Paired with ,]"
+    insets = [a.get("condition") for f in ks.WINDOWS
+              for a in ET.fromstring(files[f]).iter("animation")
+              if "symphony_inset" in (a.get("condition") or "")]
+    return (said in v[0].text and said not in v[1].text and insets
+            and all(c.endswith("String.IsEmpty(Window(Home).Property(SymphonyVP))") for c in insets))
+
+
 def test_osd_window():
     """Symphony's OSD window: shown exactly while symphony_osd is non-empty,
     one label showing it, and inset like the top bar."""
@@ -389,7 +403,7 @@ def test_osd_window():
     wrapper = root.find("controls")[0]
     label = root.find(".//control[@type='label']/label").text
     down140 = [a for a in _anims(root)
-               if a.get("condition").endswith(",140)")][0].get("end")
+               if a.get("condition").endswith(",140) + " + ks.NOT_PAIRED)][0].get("end")
     return (root.get("id") == "1190" and root.get("type") == "dialog"
             and root.find("visible").text == "!String.IsEmpty(Skin.String(symphony_osd))"
             and [v.text for v in wrapper.findall("visible")]
@@ -490,6 +504,7 @@ TESTS = [
     ("Read-ahead rides the playing line only", test_variables_carry_the_readahead_on_the_playing_line_only),
     ("File-name title shows the database title", test_file_name_title_replaced),
     ("Format line shows the film's aspect", test_format_line_aspect),
+    ("Paired with a video processor", test_paired_with_a_video_processor),
     ("Symphony OSD window", test_osd_window),
     ("Home is the GUI background only", test_home_is_the_background_only),
     ("Settings keeps three tiles in one row", test_settings_three_tiles),

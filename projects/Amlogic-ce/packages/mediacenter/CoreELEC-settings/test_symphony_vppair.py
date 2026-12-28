@@ -252,6 +252,7 @@ def test_pairing():
             rig.tick()
             st = rig.state()
             check(st['paired'] and st['processor'] == vppair.base_url(mine.hp), 'paired with the processor that reads this box\'s name')
+            check(rig.read('paired') == 'SymphonyVP\n', 'the paired file is there for Kodi')
             k = rig.kodi.settings
             check(k['videoplayer.sourcedirect'] is True and k['coreelec.amlogic.hdr2sdr'] is False and
                   k['coreelec.amlogic.dolbyvision.vs10.hdr10'] == 5 and k[vppair.DV_MODE] == 2,
@@ -307,6 +308,7 @@ def test_pairing():
             check(k['videoplayer.sourcedirect'] is False, 'the one the user changed stays as they left it')
             check(not os.path.exists(os.path.join(tmp, 'cache', 'journal.json')), 'the journal is gone')
             check(rig.read('visible') is None and rig.tunnel[-1] == {'direct': False}, 'no visible file, no tunnel')
+            check(rig.read('paired') is None, 'and no paired file')
             # it comes back
             mine.product = 'CE-0123456789ab'
             rig.tick()

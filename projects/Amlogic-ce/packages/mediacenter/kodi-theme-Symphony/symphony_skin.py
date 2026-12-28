@@ -137,6 +137,14 @@ READ_AHEAD = {
     "MediaVideoPropVar": "$INFO[Player.Process(readahead), \u2022 ]",
 }
 PLAYING = "Window.IsActive(fullscreenvideo)"
+# The box feeds a SymphonyVP video processor: Kodi sets the home window's
+# property SymphonyVP to the processor's name while it does (SymphonyVisible.h).
+# The format line says so, and the insets stand down (patch_window).
+PAIRED_PROPERTY = "Window(Home).Property(SymphonyVP)"
+NOT_PAIRED = "String.IsEmpty(%s)" % PAIRED_PROPERTY
+PAIRED = {
+    "MediaVideoPropVar": "$INFO[%s, \u2022 Paired with ,]" % PAIRED_PROPERTY,
+}
 KODI_ASPECT = "$INFO[VideoPlayer.VideoAspect, \u2022 ,:1]"
 OUR_ASPECT = "$INFO[Skin.String(%s), \u2022 ]" % ASPECT_STRING
 
@@ -264,8 +272,12 @@ def patch_window(data, direction, name="window"):
             "time": "0", "condition": cond})
         anim.text = "Conditional"
         anim.tail = "\n"
+    # Not while the box feeds a SymphonyVP video processor: Kodi itself then
+    # fits the whole GUI into the part of the frame the processor shows
+    # (windowing/SymphonyVisible.h), and an inset on top of that would shrink
+    # the overlays twice.
     for v in range(INSET_STEP, INSET_MAX + 1, INSET_STEP):
-        cond = "String.IsEqual(Skin.String(%s),%d)" % (INSET_STRING, v)
+        cond = "String.IsEqual(Skin.String(%s),%d) + %s" % (INSET_STRING, v, NOT_PAIRED)
         if direction == FIT:
             # Only while a film plays: the inset outlives the film, and Kodi's
             # own menus at idle should stay full size.
@@ -307,6 +319,8 @@ def patch_variables(data):
                 continue
             if name == MEDIA_PROP_VAR and KODI_ASPECT in value.text:
                 value.text = value.text.replace(KODI_ASPECT, OUR_ASPECT)
+            if name in PAIRED and PLAYING in (value.get("condition") or ""):
+                value.text += PAIRED[name]
             # Read-ahead goes on BEFORE the bitrate, so the format line still
             # ends in the live bitrate as test_live_bitrates requires.
             if name in READ_AHEAD and PLAYING in (value.get("condition") or ""):

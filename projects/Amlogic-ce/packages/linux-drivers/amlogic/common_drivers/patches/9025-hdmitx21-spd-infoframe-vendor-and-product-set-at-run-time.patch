@@ -1,0 +1,104 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: hdmitx21: the SPD InfoFrame's vendor and product can be set at run time
+
+The Source Product Description InfoFrame took its vendor name and product
+description from the device tree only, and the AM9 Pro's device tree has
+neither, so the box sent none (2026-12-27: hdmitx_pkt_dump lists no SPD, and
+a receiver behind it read none).
+
+Two module parameters, spd_vendor (8 characters) and spd_product (16), set
+them. Either one set takes the place of the device tree's pair, and the
+InfoFrame is sent again at once when the output is up; every mode set sends
+it too, as before. A device tree with a pair and no parameter set behaves as
+before; one with neither still sends none (a NULL name is no longer handed
+to hdmi_spd_infoframe_init).
+
+For a player that has to learn which device its picture reaches: it puts a
+name of its own in the product description, and the device reads it back
+from its HDMI input.
+---
+ drivers/media/vout/hdmitx21/hdmi_tx_video.c | 66 ++++++++++++++++++++++++++---
+ 1 file changed
+
+--- a/drivers/media/vout/hdmitx21/hdmi_tx_video.c
++++ b/drivers/media/vout/hdmitx21/hdmi_tx_video.c
+@@ -185,21 +185,72 @@
+ 	return 0;
+ }
+ 
++/* Symphony: the SPD InfoFrame's vendor name and product description, set at
++ * run time (/sys/module/.../parameters/spd_vendor, spd_product). A player
++ * puts a name of its own there, and the device its picture reaches reads it
++ * back: that is how the player learns which device it feeds. Either one set
++ * takes the place of the device tree's pair; the InfoFrame is sent again at
++ * once when the output is up.
++ */
++static char spd_vendor[9];
++static char spd_product[17];
++static struct kparam_string spd_vendor_kps = {
++	.maxlen = sizeof(spd_vendor), .string = spd_vendor,
++};
++
++static struct kparam_string spd_product_kps = {
++	.maxlen = sizeof(spd_product), .string = spd_product,
++};
++
++static int spd_text_set(const char *val, const struct kernel_param *kp)
++{
++	const struct kparam_string *kps = kp->arg;
++	size_t n = strcspn(val, "\n");
++	struct hdmitx_dev *hdev = get_hdmitx21_device();
++
++	if (n >= kps->maxlen)
++		return -ENOSPC;
++	memset(kps->string, 0, kps->maxlen);
++	memcpy(kps->string, val, n);
++	if (hdev && hdev->tx_comm.ready)
++		hdmitx_set_spd_info(hdev);
++	return 0;
++}
++
++static int spd_text_get(char *buffer, const struct kernel_param *kp)
++{
++	const struct kparam_string *kps = kp->arg;
++
++	return scnprintf(buffer, PAGE_SIZE, "%s\n", kps->string);
++}
++
++static const struct kernel_param_ops spd_text_ops = {
++	.set = spd_text_set,
++	.get = spd_text_get,
++};
++
++module_param_cb(spd_vendor, &spd_text_ops, &spd_vendor_kps, 0644);
++MODULE_PARM_DESC(spd_vendor, "SPD InfoFrame vendor name (8 characters at most)");
++module_param_cb(spd_product, &spd_text_ops, &spd_product_kps, 0644);
++MODULE_PARM_DESC(spd_product, "SPD InfoFrame product description (16 characters at most)");
++
+ /* Set Source Product Descriptor InfoFrame */
+ static void hdmitx_set_spd_info(struct hdmitx_dev *hdev)
+ {
+-	struct vendor_info_data *vend_data;
++	struct vendor_info_data *vend_data = hdev->config_data.vend_data;
+ 	struct hdmi_spd_infoframe *info = &hdev->infoframes.spd.spd;
++	const char *vendor = vend_data ? vend_data->vendor_name : NULL;
++	const char *product = vend_data ? vend_data->product_desc : NULL;
+ 
+-	if (hdev->config_data.vend_data) {
+-		vend_data = hdev->config_data.vend_data;
+-	} else {
++	if (spd_vendor[0] || spd_product[0]) {
++		vendor = spd_vendor;
++		product = spd_product;
++	}
++	if (!vendor || !product) {
+ 		HDMITX_DEBUG_VIDEO("packet: can\'t get vendor data\n");
+ 		return;
+ 	}
+ 
+-	hdmi_spd_infoframe_init(info,
+-		vend_data->vendor_name,
+-		vend_data->product_desc);
++	hdmi_spd_infoframe_init(info, vendor, product);
+ 	hdmi_spd_infoframe_set(info);
+ }

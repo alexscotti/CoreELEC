@@ -1,0 +1,12 @@
+[Unit]
+Description=Symphony: follow a SymphonyVP video processor this box feeds
+After=network.target symphony-webui.service
+
+[Service]
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /usr/lib/coreelec/symphony-vppair
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

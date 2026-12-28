@@ -194,6 +194,21 @@ def dolby_vision_tunnel(direct=None):
     return {'direct': 1 if want else 0, 'on': 1 if on else 0}
 
 
+VPPAIR_STATE = os.environ.get('SYM_VP_STATE', '/run/symphony-vp/state.json')
+
+
+def symphonyvp():
+    """What symphony-vppair is doing (its state.json): whether this box feeds
+    a SymphonyVP video processor, which one, and what it changed for it.
+    None when the service has written nothing."""
+    try:
+        with open(VPPAIR_STATE) as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 TUNNEL_LEASE_MAX_S = 3600
 _tunnel_lock = threading.Lock()
 _tunnel_timer = None
@@ -1058,7 +1073,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, {'running': running_slot(), 'selected': selected_slot(),
                                    'slots': {s: slot_info(s) for s in 'AB'},
                                    'dolby_vision': dolby_vision(),
-                                   'dolby_vision_tunnel': dolby_vision_tunnel()})
+                                   'dolby_vision_tunnel': dolby_vision_tunnel(),
+                                   'symphonyvp': symphonyvp()})
         self.send(404, 'not found', 'text/plain')
 
     def do_POST(self):

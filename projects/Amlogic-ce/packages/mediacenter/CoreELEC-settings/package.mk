@@ -23,6 +23,10 @@ post_makeinstall_target() {
   # scripts/symphony-webui is the box's Host Management page (port 80): upload
   # an A/B slot bundle, install it into the other slot, reboot, go back.
   python3 ${PKG_DIR}/test_symphony_webui.py
+  # scripts/symphony-vppair: the box finds the SymphonyVP video processor its
+  # HDMI output goes into, sends what it asks for and tells Kodi which part
+  # of the frame it shows.
+  python3 ${PKG_DIR}/test_symphony_vppair.py
 
   mkdir -p ${INSTALL}/usr/lib/coreelec
   cp ${PKG_DIR}/scripts/* ${INSTALL}/usr/lib/coreelec
@@ -37,4 +41,5 @@ post_install() {
   enable_service factory-reset.service
   enable_service symphony-hostname.service
   enable_service symphony-webui.service
+  enable_service symphony-vppair.service
 }

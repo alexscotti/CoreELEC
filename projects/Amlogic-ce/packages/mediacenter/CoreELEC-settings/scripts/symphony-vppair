@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""symphony-vppair: this box finds out by itself that its HDMI output goes
+into a SymphonyVP video processor, and follows it while it does.
+
+How it knows. The box puts a name of its own (made new at each start) in the
+Source Product Description InfoFrame it sends over HDMI (the kernel's
+spd_vendor / spd_product parameters). A SymphonyVP on the network
+(DNS-SD _symphonyvp._tcp) reports the name its HDMI input receives in
+GET /api/status (input.source.product). The processor that reports THIS
+box's name is the one this box feeds: paired. The name goes through HDMI
+switches. Checked again every few seconds; a few misses in a row (the input
+switched to another source, the processor off) end it.
+
+While paired:
+
+  - the box sends what the processor asks for (GET /api/source_hints): Kodi's
+    settings are changed over JSON-RPC, each one's own value kept in a
+    journal and put back when pairing ends (or at the next start, if the box
+    went down paired). A setting the user changes meanwhile is theirs: it is
+    left alone and not put back.
+  - the direct Dolby Vision tunnel is held on with a lease (the box's web
+    server, POST /dolby_vision_tunnel) when the processor asks for it.
+  - the part of the frame the processor puts on the screen (its `visible`
+    event and GET /api/status geometry.visible) is written to
+    /run/symphony-vp/visible, where Kodi reads it to keep subtitles and its
+    GUI on that part.
+
+Kodi's setting videoplayer.symphonyvp (on by default) turns all of it off.
+What it is doing is in /run/symphony-vp/state.json.
+"""
+import glob
+import json
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+VENDOR = 'Symphony'
+SERVICE = '_symphonyvp._tcp.local'
+RUN_DIR = os.environ.get('SYM_VP_RUN', '/run/symphony-vp')
+JOURNAL = os.environ.get('SYM_VP_JOURNAL', '/storage/.cache/symphony-vppair.json')
+SPD_GLOB = os.environ.get('SYM_VP_SPD_GLOB', '/sys/module/*/parameters/spd_product')
+WEBUI = os.environ.get('SYM_VP_WEBUI', 'http://127.0.0.1:80')
+KODI = (os.environ.get('SYM_VP_KODI_HOST', '127.0.0.1'), int(os.environ.get('SYM_VP_KODI_PORT', '9090')))
+ENABLE_SETTING = 'videoplayer.symphonyvp'
+
+TICK_S = 5              # how often the pairing is checked
+BROWSE_S = 30           # how often the network is searched while not paired
+HINTS_S = 30            # how often the processor's hints are read while paired
+MISSES = 3              # checks in a row without this box's name end the pairing
+TUNNEL_LEASE_S = 30     # the direct tunnel goes off by itself this long after the last ask
+HTTP_S = 3
+
+# Kodi's Dolby Vision Mode (coreelec.amlogic.dolbyvisionled)
+DV_TV_LED, DV_PLAYER_LED, DV_AUTO = 0, 1, 2
+DV_MODE = 'coreelec.amlogic.dolbyvisionled'
+# The VS10 engine's output for each kind of source: 5 is Bypass (sent as it
+# is), and Dolby Vision's own 0 is Dolby Vision.
+VS10_BYPASS = {'coreelec.amlogic.dolbyvision.vs10.sdr8': 5,
+               'coreelec.amlogic.dolbyvision.vs10.sdr10': 5,
+               'coreelec.amlogic.dolbyvision.vs10.hdr10': 5,
+               'coreelec.amlogic.dolbyvision.vs10.hdr10plus': 5,
+               'coreelec.amlogic.dolbyvision.vs10.hdrhlg': 5,
+               'coreelec.amlogic.dolbyvision.vs10.dv': 0}
+NO_CONVERSION = {'coreelec.amlogic.sdr2hdr': False, 'coreelec.amlogic.hdr2sdr': False,
+                 'coreelec.amlogic.sdr2dv': False, 'coreelec.amlogic.hdr2dv': False,
+                 **VS10_BYPASS}
+
+
+def log(msg):
+    print('symphony-vppair: ' + msg, flush=True)
+
+
+def new_token():
+    """This start's name for the box: 15 characters (the InfoFrame's product
+    description holds 16)."""
+    return 'CE-' + os.urandom(6).hex()
+
+
+def wanted_settings(hints, current):
+    """Kodi's settings for a processor's hints: {setting id: value}. `current`
+    ({id: value now}) decides the Dolby Vision mode: Auto already sends the
+    kind the processor's EDID offers, so only a mode that forces the other
+    kind is changed, and then to Auto."""
+    want = {}
+    if not isinstance(hints, dict):
+        return want
+    if hints.get('scaling') == 'none':
+        want['videoplayer.sourcedirect'] = True
+    if hints.get('conversion') == 'none':
+        want.update(NO_CONVERSION)
+    mode = current.get(DV_MODE)
+    if (hints.get('dolby_vision') == 'standard' and mode == DV_PLAYER_LED) or \
+       (hints.get('dolby_vision') == 'lldv' and mode == DV_TV_LED):
+        want[DV_MODE] = DV_AUTO
+    return want
+
+
+def visible_text(rect):
+    """The visible file's line for a rectangle ({x, y, width, height} in
+    shares of the frame), or None: nothing to say (none, or the whole frame)."""
+    try:
+        x, y, w, h = (float(rect[k]) for k in ('x', 'y', 'width', 'height'))
+    except (TypeError, KeyError, ValueError):
+        return None
+    if x <= 0 and y <= 0 and w >= 1 and h >= 1:
+        return None
+    return '%.4f %.4f %.4f %.4f\n' % (x, y, w, h)
+
+
+# ---- Kodi -----------------------------------------------------------------------
+
+class Kodi:
+    """Kodi's JSON-RPC on its local TCP port (on by default: "Allow remote
+    control from applications on this system")."""
+
+    def __init__(self, addr=KODI, timeout=HTTP_S):
+        self.addr, self.timeout, self.n = addr, timeout, 0
+
+    def call(self, method, params=None):
+        """The result, or None (Kodi not there, or it refused)."""
+        self.n += 1
+        req = {'jsonrpc': '2.0', 'id': self.n, 'method': method}
+        if params is not None:
+            req['params'] = params
+        try:
+            with socket.create_connection(self.addr, self.timeout) as s:
+                s.settimeout(self.timeout)
+                s.sendall(json.dumps(req).encode())
+                buf, dec, end = '', json.JSONDecoder(), time.time() + self.timeout
+                while time.time() < end:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk.decode('utf-8', 'replace')
+                    while buf.lstrip():
+                        try:
+                            obj, used = dec.raw_decode(buf.lstrip())
+                        except ValueError:
+                            break               # not whole yet
+                        buf = buf.lstrip()[used:]
+                        if isinstance(obj, dict) and obj.get('id') == self.n:
+                            return obj.get('result')
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def get(self, setting):
+        r = self.call('Settings.GetSettingValue', {'setting': setting})
+        return r.get('value') if isinstance(r, dict) else None
+
+    def set(self, setting, value):
+        return self.call('Settings.SetSettingValue', {'setting': setting, 'value': value}) is True
+
+
+# ---- finding processors ---------------------------------------------------------
+
+def dns_name(buf, off):
+    """(name, offset after it) at off, following compression pointers."""
+    labels, end, hops = [], None, 0
+    while True:
+        n = buf[off]
+        if n == 0:
+            off += 1
+            break
+        if n & 0xC0 == 0xC0:
+            if end is None:
+                end = off + 2
+            off = ((n & 0x3F) << 8) | buf[off + 1]
+            hops += 1
+            if hops > 32:
+                raise ValueError('compression loop')
+            continue
+        labels.append(buf[off + 1:off + 1 + n].decode('utf-8', 'replace'))
+        off += 1 + n
+    return '.'.join(labels), (end if end is not None else off)
+
+
+def parse_answer(buf, stype=SERVICE):
+    """{(address or host name, port)} of every instance of `stype` in one mDNS
+    answer: its SRV records, with the A record of the target when the answer
+    carries it."""
+    stype = stype.rstrip('.')
+    _, _, qd, an, ns, ar = struct.unpack('>HHHHHH', buf[:12])
+    off = 12
+    for _ in range(qd):
+        _, off = dns_name(buf, off)
+        off += 4
+    srv, addr = [], {}
+    for _ in range(an + ns + ar):
+        name, off = dns_name(buf, off)
+        rtype, _, _, rdlen = struct.unpack('>HHIH', buf[off:off + 10])
+        off += 10
+        if rtype == 33 and name.endswith('.' + stype):
+            port = struct.unpack('>H', buf[off + 4:off + 6])[0]
+            target, _ = dns_name(buf, off + 6)
+            srv.append((target.rstrip('.'), port))
+        elif rtype == 1 and rdlen == 4:
+            addr[name.rstrip('.')] = socket.inet_ntoa(buf[off:off + 4])
+        off += rdlen
+    return {(addr.get(t, t), p) for t, p in srv}
+
+
+def browse(stype=SERVICE, wait=2.0):
+    """One-shot (legacy unicast) PTR query for `stype`: {(host, port)}."""
+    found = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+        s.bind(('', 0))
+        s.settimeout(0.3)
+    except OSError:
+        return found
+    qname = b''.join(bytes([len(p)]) + p.encode() for p in stype.rstrip('.').split('.')) + b'\0'
+    q = struct.pack('>HHHHHH', 0, 0, 1, 0, 0, 0) + qname + struct.pack('>HH', 12, 1)
+    t0, sent = time.time(), 0
+    try:
+        while time.time() - t0 < wait:
+            if sent < 2 and time.time() - t0 >= sent * 0.7:
+                try:
+                    s.sendto(q, ('224.0.0.251', 5353))
+                except OSError:
+                    pass                    # no network yet
+                sent += 1
+            try:
+                buf, _ = s.recvfrom(9000)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                found |= parse_answer(buf, stype)
+            except (ValueError, IndexError, struct.error):
+                pass                        # one malformed answer does not spoil the rest
+    finally:
+        s.close()
+    return found
+
+
+def http_json(url, body=None, timeout=HTTP_S):
+    """GET (or POST `body`) and the JSON answer, or None."""
+    try:
+        req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
+                                     headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+
+
+def base_url(hp):
+    host, port = hp
+    return 'http://%s%s' % (host, '' if port == 80 else ':%d' % port)
+
+
+# ---- the pairing ----------------------------------------------------------------
+
+class Pair:
+    def __init__(self, kodi, token=None, fetch=http_json, browse=browse, clock=time.monotonic,
+                 run_dir=RUN_DIR, journal=JOURNAL, spd_glob=SPD_GLOB, webui=WEBUI):
+        self.kodi, self.fetch, self.browse, self.clock = kodi, fetch, browse, clock
+        self.token = token or new_token()
+        self.run_dir, self.journal_path, self.spd_glob, self.webui = run_dir, journal, spd_glob, webui
+        self.lock = threading.RLock()
+        self.host = None                # (host, port) of the processor this box feeds
+        self.since = None               # when it was paired (wall clock)
+        self.misses = 0
+        self.candidates = set()         # processors seen on the network
+        self.next_browse = 0.0
+        self.hints, self.hints_at = None, None
+        self.enabled = True             # the Kodi setting, as last read
+        self.spd_ok = False
+        self.tunnel = False             # this service holds the direct tunnel on
+        self.visible = None             # the visible file's text now
+        self.journal = self._load_journal()
+        self.listener = None
+
+    # -- files
+
+    def _load_journal(self):
+        try:
+            with open(self.journal_path) as f:
+                j = json.load(f)
+            return j if isinstance(j, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_journal(self):
+        try:
+            if not self.journal:
+                if os.path.exists(self.journal_path):
+                    os.remove(self.journal_path)
+                return
+            os.makedirs(os.path.dirname(self.journal_path), exist_ok=True)
+            tmp = self.journal_path + '.tmp'
+            with open(tmp, 'w') as f:
+                json.dump(self.journal, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.journal_path)
+        except OSError as e:
+            log('journal: %s' % e)
+
+    def _write(self, name, text):
+        """run_dir/name holds `text` (None: no such file)."""
+        path = os.path.join(self.run_dir, name)
+        try:
+            if text is None:
+                if os.path.exists(path):
+                    os.remove(path)
+                return
+            os.makedirs(self.run_dir, exist_ok=True)
+            with open(path + '.tmp', 'w') as f:
+                f.write(text)
+            os.replace(path + '.tmp', path)
+        except OSError as e:
+            log('%s: %s' % (name, e))
+
+    def set_visible(self, rect):
+        with self.lock:
+            text = visible_text(rect) if self.host else None
+            if text != self.visible:
+                self.visible = text
+                self._write('visible', text)
+                log('the part of the frame that is seen: %s' % (text.strip() if text else 'all of it'))
+
+    def write_state(self):
+        with self.lock:
+            st = {'paired': self.host is not None,
+                  'processor': base_url(self.host) if self.host else None,
+                  'since': self.since, 'enabled': self.enabled, 'name': self.token,
+                  'can_name_itself': self.spd_ok, 'hints': self.hints,
+                  'settings': {k: v for k, v in self.journal.items()},
+                  'dolby_vision_direct': self.tunnel,
+                  'visible': self.visible.split() if self.visible else None}
+        self._write('state.json', json.dumps(st) + '\n')
+
+    # -- this box's name on HDMI
+
+    def set_spd(self):
+        """The InfoFrame carries this box's name: True. False on a kernel
+        that cannot set it."""
+        ok = False
+        for product in glob.glob(self.spd_glob):
+            vendor = os.path.join(os.path.dirname(product), 'spd_vendor')
+            try:
+                with open(product) as f:
+                    if f.read().strip() == self.token:
+                        ok = True
+                        continue
+                # the product last: each write sends the InfoFrame again
+                with open(vendor, 'w') as f:
+                    f.write(VENDOR)
+                with open(product, 'w') as f:
+                    f.write(self.token)
+                ok = True
+            except OSError as e:
+                log('%s: %s' % (product, e))
+        if ok != self.spd_ok:
+            log('this box names itself %r on HDMI' % self.token if ok else
+                'this kernel cannot name the box on HDMI (no spd_product): no pairing')
+        self.spd_ok = ok
+        return ok
+
+    # -- Kodi's settings
+
+    def apply_settings(self):
+        """Kodi's settings as the hints ask, each one's own value journalled
+        first. One the user changed after it was set here is left to them."""
+        hints = self.hints
+        ids = set(NO_CONVERSION) | {'videoplayer.sourcedirect', DV_MODE} | set(self.journal)
+        current = {}
+        for sid in sorted(ids):
+            v = self.kodi.get(sid)
+            if v is not None:
+                current[sid] = v
+        if not current:
+            return                              # Kodi is not there: next time
+        # what is asked for depends on the user's OWN values (the Dolby Vision
+        # mode), not on what this service has set them to meanwhile
+        own = dict(current)
+        for sid, entry in self.journal.items():
+            if not entry.get('user') and sid in own and own[sid] == entry['set']:
+                own[sid] = entry['was']
+        want = wanted_settings(hints, own)
+        changed = False
+        for sid, entry in list(self.journal.items()):
+            if sid not in current:
+                continue
+            if entry.get('user'):
+                continue
+            if current[sid] != entry['set']:
+                log('%s was changed to %r by the user: left alone' % (sid, current[sid]))
+                self.journal[sid] = {'user': True}
+                changed = True
+            elif sid not in want:               # the processor no longer asks for it
+                if self.kodi.set(sid, entry['was']):
+                    log('%s back to %r' % (sid, entry['was']))
+                    del self.journal[sid]
+                    changed = True
+        for sid, val in sorted(want.items()):
+            if sid not in current or sid in self.journal or current[sid] == val:
+                continue
+            self.journal[sid] = {'was': current[sid], 'set': val}
+            self._save_journal()                # before the change: a crash still puts it back
+            if self.kodi.set(sid, val):
+                log('%s: %r -> %r' % (sid, current[sid], val))
+            else:
+                del self.journal[sid]
+            changed = True
+        if changed:
+            self._save_journal()
+
+    def restore_settings(self):
+        """Every journalled setting back to its own value, unless the user
+        has changed it since. True when the journal is empty afterwards."""
+        for sid, entry in list(self.journal.items()):
+            if entry.get('user'):
+                del self.journal[sid]
+                continue
+            cur = self.kodi.get(sid)
+            if cur is None:
+                continue                        # Kodi is not there: kept for later
+            if cur == entry['set']:
+                if not self.kodi.set(sid, entry['was']):
+                    continue
+                log('%s back to %r' % (sid, entry['was']))
+            del self.journal[sid]
+        self._save_journal()
+        return not self.journal
+
+    # -- the direct Dolby Vision tunnel
+
+    def set_tunnel(self, on):
+        if on:
+            r = self.fetch(self.webui + '/dolby_vision_tunnel', {'direct': True, 'lease_s': TUNNEL_LEASE_S})
+            held = isinstance(r, dict)
+            if held != self.tunnel:
+                log('direct Dolby Vision tunnel ' + ('asked for' if held else 'not available'))
+            self.tunnel = held
+        elif self.tunnel:
+            self.fetch(self.webui + '/dolby_vision_tunnel', {'direct': False})
+            self.tunnel = False
+            log('direct Dolby Vision tunnel let go')
+
+    # -- pairing
+
+    def feeds(self, hp):
+        """The processor's status when its input carries this box's name;
+        None when it carries another or none; False when it does not answer."""
+        st = self.fetch(base_url(hp) + '/api/status')
+        if not isinstance(st, dict):
+            return False
+        src = (st.get('input') or {}).get('source') or {}
+        return st if src.get('product') == self.token else None
+
+    def pair(self, hp, status):
+        with self.lock:
+            self.host, self.misses, self.since = hp, 0, round(time.time())
+            self.hints, self.hints_at = None, None
+        log('paired with %s' % base_url(hp))
+        self.set_visible((status.get('geometry') or {}).get('visible'))
+        self.listener = threading.Thread(target=self.listen, args=(hp,), daemon=True, name='events')
+        self.listener.start()
+
+    def unpair(self, why):
+        with self.lock:
+            if self.host is None and not self.journal and not self.tunnel:
+                return
+            was, self.host, self.since = self.host, None, None
+            self.hints, self.hints_at = None, None
+        if was:
+            log('no longer paired with %s (%s)' % (base_url(was), why))
+        self.set_visible(None)
+        self.set_tunnel(False)
+        self.restore_settings()
+
+    def listen(self, hp):
+        """The processor's `visible` events, as they come (the long poll)."""
+        url, boot, since = base_url(hp) + '/api/events', None, 0
+        while self.host == hp:
+            # the first ask only learns where the events stand: answered at once
+            q = '?since=%d&timeout=%d' % (since, 20 if boot else 0) + ('&boot_id=%s' % boot if boot else '')
+            r = self.fetch(url + q, timeout=30)
+            if self.host != hp:
+                return
+            if not isinstance(r, dict):
+                time.sleep(2)
+                continue
+            if r.get('boot_id') != boot:        # the first answer, or the processor restarted
+                first, boot, since = boot is None, r.get('boot_id'), r.get('seq', 0)
+                if first:
+                    continue
+            since = max(since, r.get('seq', since))
+            for ev in r.get('events') or []:
+                if ev.get('type') == 'visible':
+                    self.set_visible(ev)
+
+    def tick(self):
+        now = self.clock()
+        enabled = self.kodi.get(ENABLE_SETTING)
+        if enabled is not None:                 # Kodi not there: as last read
+            self.enabled = bool(enabled)
+        named = self.set_spd()
+        if not self.enabled or not named:
+            self.unpair('turned off in Kodi' if not self.enabled else 'cannot name itself')
+            return self.write_state()
+        if self.host:
+            st = self.feeds(self.host)
+            if st:
+                self.misses = 0
+                self.set_visible((st.get('geometry') or {}).get('visible'))
+            else:
+                self.misses += 1
+                if self.misses >= MISSES:
+                    self.unpair('it does not answer' if st is False else
+                                'its input has another source')
+        else:
+            if self.journal and self.restore_settings():
+                log('settings left changed by an earlier run are put back')
+            if now >= self.next_browse:
+                self.next_browse = now + BROWSE_S
+                self.candidates |= self.browse()
+            for hp in sorted(self.candidates):
+                st = self.feeds(hp)
+                if st:
+                    self.pair(hp, st)
+                    break
+        if self.host:
+            if self.hints_at is None or now - self.hints_at >= HINTS_S:
+                h = self.fetch(base_url(self.host) + '/api/source_hints')
+                if isinstance(h, dict):
+                    if h != self.hints:
+                        log('the processor asks for: %s' % json.dumps(h, sort_keys=True))
+                    self.hints, self.hints_at = h, now
+            if self.hints:
+                self.apply_settings()
+                self.set_tunnel(bool(self.hints.get('dolby_vision_direct')))
+        self.write_state()
+
+
+def main():
+    pair = Pair(Kodi())
+    log('started, name %r' % pair.token)
+    while True:
+        try:
+            pair.tick()
+        except Exception as e:              # keep going whatever happens
+            log('tick: %r' % (e,))
+        time.sleep(TICK_S)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

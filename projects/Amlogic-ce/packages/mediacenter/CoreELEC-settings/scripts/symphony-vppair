@@ -87,11 +87,23 @@ def new_token():
     return 'CE-' + os.urandom(6).hex()
 
 
+# A title that carries Dolby Vision and HDR10+ both: which one plays. Two
+# settings, for a file with two video streams (0 Dolby Vision, 1 HDR10+) and
+# for a Blu-ray with both on one picture (0 prefer HDR10+, 1 prefer Dolby Vision).
+DUAL_STREAMS = 'coreelec.amlogic.dolbyvision.dual.priority'
+DUAL_BLURAY = 'coreelec.amlogic.dolbyvision.bluray.dualhdr'
+PREFER_DV = {DUAL_STREAMS: 0, DUAL_BLURAY: 1}
+
+
 def wanted_settings(hints, current):
-    """Kodi's settings for a processor's hints: {setting id: value}. `current`
-    ({id: value now}) decides the Dolby Vision mode: Auto already sends the
-    kind the processor's EDID offers, so only a mode that forces the other
-    kind is changed, and then to Auto."""
+    """Kodi's settings for a processor's hints: {setting id: value}.
+
+    A processor that takes Dolby Vision gets it: a title with Dolby Vision
+    and HDR10+ both plays as Dolby Vision, and when the processor reads
+    standard Dolby Vision the mode is TV-led, always (not Auto: the box does
+    not leave it to what an EDID in between says). A processor that takes
+    only low latency has a TV-led mode (`current`: {id: value now}) made
+    Auto, which sends it."""
     want = {}
     if not isinstance(hints, dict):
         return want
@@ -99,9 +111,12 @@ def wanted_settings(hints, current):
         want['videoplayer.sourcedirect'] = True
     if hints.get('conversion') == 'none':
         want.update(NO_CONVERSION)
-    mode = current.get(DV_MODE)
-    if (hints.get('dolby_vision') == 'standard' and mode == DV_PLAYER_LED) or \
-       (hints.get('dolby_vision') == 'lldv' and mode == DV_TV_LED):
+    dv = hints.get('dolby_vision')
+    if dv in ('standard', 'lldv'):
+        want.update(PREFER_DV)
+    if dv == 'standard':
+        want[DV_MODE] = DV_TV_LED
+    elif dv == 'lldv' and current.get(DV_MODE) == DV_TV_LED:
         want[DV_MODE] = DV_AUTO
     return want
 
@@ -378,7 +393,7 @@ class Pair:
         """Kodi's settings as the hints ask, each one's own value journalled
         first. One the user changed after it was set here is left to them."""
         hints = self.hints
-        ids = set(NO_CONVERSION) | {'videoplayer.sourcedirect', DV_MODE} | set(self.journal)
+        ids = set(NO_CONVERSION) | set(PREFER_DV) | {'videoplayer.sourcedirect', DV_MODE} | set(self.journal)
         current = {}
         for sid in sorted(ids):
             v = self.kodi.get(sid)

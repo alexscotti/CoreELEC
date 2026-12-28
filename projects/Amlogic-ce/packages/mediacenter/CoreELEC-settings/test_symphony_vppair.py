@@ -122,6 +122,8 @@ class FakeKodi:
                          'coreelec.amlogic.sdr2hdr': False, 'coreelec.amlogic.hdr2sdr': True,
                          'coreelec.amlogic.sdr2dv': False, 'coreelec.amlogic.hdr2dv': False,
                          'coreelec.amlogic.dolbyvisionled': 1,
+                         'coreelec.amlogic.dolbyvision.dual.priority': 0,
+                         'coreelec.amlogic.dolbyvision.bluray.dualhdr': 0,
                          'coreelec.amlogic.dolbyvision.vs10.sdr8': 5,
                          'coreelec.amlogic.dolbyvision.vs10.sdr10': 5,
                          'coreelec.amlogic.dolbyvision.vs10.hdr10': 2,
@@ -205,13 +207,17 @@ def test_pure():
     check(w['videoplayer.sourcedirect'] is True and w['coreelec.amlogic.hdr2sdr'] is False and
           w['coreelec.amlogic.dolbyvision.vs10.hdr10'] == 5 and w['coreelec.amlogic.dolbyvision.vs10.dv'] == 0,
           'hints become source direct and no conversion')
-    check(w[vppair.DV_MODE] == 2, 'Player-led with a processor that reads standard Dolby Vision: Auto')
-    check(vppair.DV_MODE not in vppair.wanted_settings(HINTS, {vppair.DV_MODE: 2}), 'Auto is left alone')
-    check(vppair.DV_MODE not in vppair.wanted_settings(HINTS, {vppair.DV_MODE: 0}), 'TV-led is left alone for standard')
+    check(w[vppair.DV_MODE] == 0, 'a processor that reads standard Dolby Vision: TV-led, from Player-led')
+    check(vppair.wanted_settings(HINTS, {vppair.DV_MODE: 2})[vppair.DV_MODE] == 0, '... and from Auto')
+    check(w[vppair.DUAL_STREAMS] == 0 and w[vppair.DUAL_BLURAY] == 1,
+          'a title with Dolby Vision and HDR10+ both plays as Dolby Vision')
     lldv = dict(HINTS, dolby_vision='lldv')
-    check(vppair.wanted_settings(lldv, {vppair.DV_MODE: 0})[vppair.DV_MODE] == 2, 'TV-led with an LLDV-only processor: Auto')
-    check(vppair.DV_MODE not in vppair.wanted_settings(dict(HINTS, dolby_vision=None), {vppair.DV_MODE: 1}),
-          'no Dolby Vision hint: the mode is left alone')
+    wl = vppair.wanted_settings(lldv, {vppair.DV_MODE: 0})
+    check(wl[vppair.DV_MODE] == 2 and wl[vppair.DUAL_BLURAY] == 1, 'TV-led with an LLDV-only processor: Auto, Dolby Vision still preferred')
+    check(vppair.DV_MODE not in vppair.wanted_settings(lldv, {vppair.DV_MODE: 1}), '... Player-led and Auto are left')
+    none = vppair.wanted_settings(dict(HINTS, dolby_vision=None), {vppair.DV_MODE: 1})
+    check(vppair.DV_MODE not in none and vppair.DUAL_BLURAY not in none,
+          'no Dolby Vision hint: the mode and the preference are left alone')
     check(vppair.wanted_settings({'version': 9}, {}) == {} and vppair.wanted_settings(None, {}) == {},
           'hints it does not know ask for nothing')
     check(vppair.visible_text(BAND) == '0.0000 0.1296 1.0000 0.7407\n', 'the visible file\'s line')
@@ -255,11 +261,12 @@ def test_pairing():
             check(rig.read('paired') == 'SymphonyVP\n', 'the paired file is there for Kodi')
             k = rig.kodi.settings
             check(k['videoplayer.sourcedirect'] is True and k['coreelec.amlogic.hdr2sdr'] is False and
-                  k['coreelec.amlogic.dolbyvision.vs10.hdr10'] == 5 and k[vppair.DV_MODE] == 2,
+                  k['coreelec.amlogic.dolbyvision.vs10.hdr10'] == 5 and k[vppair.DV_MODE] == 0 and
+                  k[vppair.DUAL_BLURAY] == 1,
                   'Kodi\'s settings follow the hints')
             check(sorted(s for s, _ in rig.kodi.writes) == sorted(
                 ['videoplayer.sourcedirect', 'coreelec.amlogic.hdr2sdr',
-                 'coreelec.amlogic.dolbyvision.vs10.hdr10', vppair.DV_MODE]),
+                 'coreelec.amlogic.dolbyvision.vs10.hdr10', vppair.DV_MODE, vppair.DUAL_BLURAY]),
                   'only the settings that differed were written')
             with open(os.path.join(tmp, 'cache', 'journal.json')) as f:
                 j = json.load(f)

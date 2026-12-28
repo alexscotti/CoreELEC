@@ -17,7 +17,8 @@ While paired:
   - the box sends what the processor asks for (GET /api/source_hints): Kodi's
     settings are changed over JSON-RPC, each one's own value kept in a
     journal and put back when pairing ends (or at the next start, if the box
-    went down paired). A setting the user changes meanwhile is theirs: it is
+    went down paired). The journal keeps a setting until Kodi has written
+    the value put back to its settings file. A setting the user changes meanwhile is theirs: it is
     left alone and not put back.
   - the direct Dolby Vision tunnel is held on with a lease (the box's web
     server, POST /dolby_vision_tunnel) when the processor asks for it.
@@ -35,6 +36,7 @@ What it is doing is in /run/symphony-vp/state.json.
 import glob
 import json
 import os
+import re
 import socket
 import struct
 import sys
@@ -49,6 +51,7 @@ PROCESSOR_NAME = 'SymphonyVP'           # what Kodi's skin calls the processor
 SERVICE = '_symphonyvp._tcp.local'
 RUN_DIR = os.environ.get('SYM_VP_RUN', '/run/symphony-vp')
 JOURNAL = os.environ.get('SYM_VP_JOURNAL', '/storage/.cache/symphony-vppair.json')
+GUISETTINGS = os.environ.get('SYM_VP_GUISETTINGS', '/storage/.kodi/userdata/guisettings.xml')
 SPD_GLOB = os.environ.get('SYM_VP_SPD_GLOB', '/sys/module/*/parameters/spd_product')
 WEBUI = os.environ.get('SYM_VP_WEBUI', 'http://127.0.0.1:80')
 KODI = (os.environ.get('SYM_VP_KODI_HOST', '127.0.0.1'), int(os.environ.get('SYM_VP_KODI_PORT', '9090')))
@@ -79,6 +82,11 @@ NO_CONVERSION = {'coreelec.amlogic.sdr2hdr': False, 'coreelec.amlogic.hdr2sdr': 
 
 def log(msg):
     print('symphony-vppair: ' + msg, flush=True)
+
+
+def as_text(value):
+    """A setting's value as guisettings.xml writes it."""
+    return 'true' if value is True else 'false' if value is False else str(value)
 
 
 def new_token():
@@ -282,10 +290,11 @@ def base_url(hp):
 
 class Pair:
     def __init__(self, kodi, token=None, fetch=http_json, browse=browse, clock=time.monotonic,
-                 run_dir=RUN_DIR, journal=JOURNAL, spd_glob=SPD_GLOB, webui=WEBUI):
+                 run_dir=RUN_DIR, journal=JOURNAL, spd_glob=SPD_GLOB, webui=WEBUI, guisettings=GUISETTINGS):
         self.kodi, self.fetch, self.browse, self.clock = kodi, fetch, browse, clock
         self.token = token or new_token()
         self.run_dir, self.journal_path, self.spd_glob, self.webui = run_dir, journal, spd_glob, webui
+        self.guisettings = guisettings      # Kodi's settings file (None: not looked at)
         self.lock = threading.RLock()
         self.host = None                # (host, port) of the processor this box feeds
         self.since = None               # when it was paired (wall clock)
@@ -389,6 +398,27 @@ class Pair:
 
     # -- Kodi's settings
 
+    def on_disk(self, sid):
+        """The setting's value in Kodi's guisettings.xml, as text; None when
+        the file or the setting is not there."""
+        try:
+            with open(self.guisettings, encoding='utf-8', errors='replace') as f:
+                m = re.search(r'<setting id="%s"[^>]*>([^<]*)</setting>' % re.escape(sid), f.read())
+            return m.group(1).strip() if m else None
+        except (OSError, TypeError):
+            return None
+
+    def _prune(self):
+        """A setting put back stays in the journal until Kodi has written it
+        to guisettings.xml: Kodi keeps a change made over JSON-RPC in memory
+        and writes the file later, so a box switched off in between starts
+        with the value set for the processor, and the journal is what puts
+        the user's own back. With no file to look at, it is taken as written."""
+        for sid, entry in list(self.journal.items()):
+            if entry.get('restored') and (not self.guisettings or
+                                          self.on_disk(sid) == as_text(entry['was'])):
+                del self.journal[sid]
+
     def apply_settings(self):
         """Kodi's settings as the hints ask, each one's own value journalled
         first. One the user changed after it was set here is left to them."""
@@ -408,21 +438,31 @@ class Pair:
             if not entry.get('user') and sid in own and own[sid] == entry['set']:
                 own[sid] = entry['was']
         want = wanted_settings(hints, own)
-        changed = False
+        before = json.dumps(self.journal, sort_keys=True)
         for sid, entry in list(self.journal.items()):
-            if sid not in current:
+            if sid not in current or entry.get('user'):
                 continue
-            if entry.get('user'):
-                continue
+            if entry.get('restored'):
+                if current[sid] == entry['set'] != entry['was']:
+                    del entry['restored']       # Kodi came back with the processor's value: in force again
+                elif current[sid] != entry['was']:
+                    del self.journal[sid]       # changed since it was put back: the user's
+                    continue
+                elif sid in want and want[sid] != entry['was']:
+                    self.journal[sid] = {'was': entry['was'], 'set': want[sid]}
+                    self._save_journal()
+                    if self.kodi.set(sid, want[sid]):
+                        log('%s: %r -> %r' % (sid, entry['was'], want[sid]))
+                    continue
+                else:
+                    continue
             if current[sid] != entry['set']:
                 log('%s was changed to %r by the user: left alone' % (sid, current[sid]))
                 self.journal[sid] = {'user': True}
-                changed = True
             elif sid not in want:               # the processor no longer asks for it
                 if self.kodi.set(sid, entry['was']):
                     log('%s back to %r' % (sid, entry['was']))
-                    del self.journal[sid]
-                    changed = True
+                    entry['restored'] = True
         for sid, val in sorted(want.items()):
             if sid not in current or sid in self.journal or current[sid] == val:
                 continue
@@ -432,13 +472,15 @@ class Pair:
                 log('%s: %r -> %r' % (sid, current[sid], val))
             else:
                 del self.journal[sid]
-            changed = True
-        if changed:
+        self._prune()
+        if json.dumps(self.journal, sort_keys=True) != before:
             self._save_journal()
 
     def restore_settings(self):
         """Every journalled setting back to its own value, unless the user
-        has changed it since. True when the journal is empty afterwards."""
+        has changed it since. True when none is left to put back (one put
+        back stays in the journal until Kodi has written it: _prune)."""
+        before = json.dumps(self.journal, sort_keys=True)
         for sid, entry in list(self.journal.items()):
             if entry.get('user'):
                 del self.journal[sid]
@@ -446,13 +488,19 @@ class Pair:
             cur = self.kodi.get(sid)
             if cur is None:
                 continue                        # Kodi is not there: kept for later
-            if cur == entry['set']:
+            if cur == entry['set'] != entry['was']:
                 if not self.kodi.set(sid, entry['was']):
                     continue
                 log('%s back to %r' % (sid, entry['was']))
-            del self.journal[sid]
-        self._save_journal()
-        return not self.journal
+                entry['restored'] = True
+            elif cur == entry['was']:
+                entry['restored'] = True
+            else:
+                del self.journal[sid]           # neither: the user's
+        self._prune()
+        if json.dumps(self.journal, sort_keys=True) != before:
+            self._save_journal()
+        return all(e.get('restored') for e in self.journal.values())
 
     # -- the direct Dolby Vision tunnel
 
@@ -543,8 +591,8 @@ class Pair:
                     self.unpair('it does not answer' if st is False else
                                 'its input has another source')
         else:
-            if self.journal and self.restore_settings():
-                log('settings left changed by an earlier run are put back')
+            if self.journal:
+                self.restore_settings()         # left by an earlier run, or not yet written by Kodi
             if now >= self.next_browse:
                 self.next_browse = now + BROWSE_S
                 self.candidates |= self.browse()

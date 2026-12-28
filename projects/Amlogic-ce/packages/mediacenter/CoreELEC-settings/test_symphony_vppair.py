@@ -146,7 +146,7 @@ class FakeKodi:
 
 
 class Rig:
-    def __init__(self, tmp, vps, kodi=None, journal=None):
+    def __init__(self, tmp, vps, kodi=None, journal=None, guisettings=None):
         self.tmp = tmp
         self.params = os.path.join(tmp, 'sys', 'module', 'aml_media', 'parameters')
         os.makedirs(self.params, exist_ok=True)
@@ -170,7 +170,7 @@ class Rig:
                                 run_dir=os.path.join(tmp, 'run'),
                                 journal=journal or os.path.join(tmp, 'cache', 'journal.json'),
                                 spd_glob=os.path.join(tmp, 'sys', 'module', '*', 'parameters', 'spd_product'),
-                                webui='http://webui')
+                                webui='http://webui', guisettings=guisettings)
 
     def tick(self, seconds=5):
         self.now += seconds
@@ -373,6 +373,69 @@ def test_leftover_journal_and_kodi_away():
             vp.close()
 
 
+def test_the_journal_outlives_kodi_writing_its_file():
+    """Kodi keeps a JSON-RPC change in memory and writes guisettings.xml later:
+    a setting put back stays journalled until the file has it."""
+    vp = FakeVP()
+    vp.product = 'CE-0123456789ab'
+    with tempfile.TemporaryDirectory() as tmp:
+        gs = os.path.join(tmp, 'guisettings.xml')
+        jpath = os.path.join(tmp, 'cache', 'journal.json')
+
+        def disk(mode):
+            with open(gs, 'w') as f:
+                f.write('<settings version="2">\n    <setting id="%s">%s</setting>\n</settings>\n' % (vppair.DV_MODE, mode))
+        try:
+            kodi = FakeKodi(**{'videoplayer.sourcedirect': True, 'coreelec.amlogic.hdr2sdr': False,
+                               'coreelec.amlogic.dolbyvision.vs10.hdr10': 5,
+                               'coreelec.amlogic.dolbyvision.bluray.dualhdr': 1, vppair.DV_MODE: 2})
+            disk(2)
+            rig = Rig(tmp, [vp], kodi=kodi, journal=jpath, guisettings=gs)
+            rig.tick()
+            check(kodi.settings[vppair.DV_MODE] == 0 and rig.state()['settings'] ==
+                  {vppair.DV_MODE: {'was': 2, 'set': 0}}, 'paired: the mode is TV-led, journalled')
+            disk(0)                                 # Kodi wrote its file during the film
+            vp.product = 'Videocore'
+            rig.tick(); rig.tick(); rig.tick()
+            check(kodi.settings[vppair.DV_MODE] == 2, 'unpaired: the mode is back in Kodi')
+            with open(jpath) as f:
+                j = json.load(f)
+            check(j == {vppair.DV_MODE: {'was': 2, 'set': 0, 'restored': True}},
+                  'but the file still has the processor\'s value: the journal keeps it')
+            # the box loses power now: Kodi starts with what its file holds
+            kodi2 = FakeKodi(**dict(kodi.settings, **{vppair.DV_MODE: 0}))
+            rig2 = Rig(tmp, [vp], kodi=kodi2, journal=jpath, guisettings=gs)
+            rig2.tick()
+            check(kodi2.settings[vppair.DV_MODE] == 2, 'after a power cut the journal puts the user\'s own value back')
+            check(os.path.exists(jpath), 'and still waits for the file')
+            # paired again before Kodi has written: the user's own value is still the one remembered
+            vp.product = 'CE-0123456789ab'
+            rig2.tick()
+            check(kodi2.settings[vppair.DV_MODE] == 0 and rig2.state()['settings'][vppair.DV_MODE] == {'was': 2, 'set': 0},
+                  'paired again meanwhile: set again, the own value kept')
+            vp.product = None
+            rig2.tick(); rig2.tick(); rig2.tick()
+            disk(2)                                 # Kodi writes its file
+            rig2.tick()
+            check(kodi2.settings[vppair.DV_MODE] == 2 and not os.path.exists(jpath),
+                  'once Kodi has written the value put back, the journal is gone')
+            # put back, then changed by the user before Kodi wrote: theirs
+            vp.product = 'CE-0123456789ab'
+            disk(2)
+            rig2.tick()
+            disk(0)
+            vp.product = None
+            rig2.tick(); rig2.tick(); rig2.tick()
+            kodi2.settings[vppair.DV_MODE] = 1
+            rig2.tick()
+            check(kodi2.settings[vppair.DV_MODE] == 1 and not os.path.exists(jpath),
+                  'a value the user sets after it was put back is theirs: nothing is journalled')
+        finally:
+            rig.pair.host = None
+            rig2.pair.host = None
+            vp.close()
+
+
 def test_no_spd():
     vp = FakeVP()
     vp.product = 'CE-0123456789ab'
@@ -392,6 +455,7 @@ test_pure()
 test_mdns()
 test_pairing()
 test_leftover_journal_and_kodi_away()
+test_the_journal_outlives_kodi_writing_its_file()
 test_no_spd()
 print('%d checks, %d failed' % (n, fails))
 sys.exit(1 if fails else 0)

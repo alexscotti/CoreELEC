@@ -202,7 +202,7 @@ def dolby_vision_tunnel(direct=None, film=None):
     try:
         if direct is False:
             film = False
-        if film is not None:
+        if film is not None and os.path.exists(fpath):
             with open(fpath, 'w') as f:
                 f.write('1' if film else '0')
         with open(fpath) as f:

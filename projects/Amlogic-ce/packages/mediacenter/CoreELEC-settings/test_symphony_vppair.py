@@ -15,6 +15,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# the script is loaded as a module: no __pycache__ beside it (package.mk copies scripts/*)
+sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader('vppair', os.path.join(HERE, 'scripts', 'symphony-vppair'))
 spec = importlib.util.spec_from_loader('vppair', loader)
 vppair = importlib.util.module_from_spec(spec)

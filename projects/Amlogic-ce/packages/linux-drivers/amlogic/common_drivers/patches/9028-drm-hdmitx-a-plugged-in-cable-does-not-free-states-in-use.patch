@@ -1,0 +1,69 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: drm/hdmitx: a cable that comes back does not free display states in use
+
+The hotplug callback uses the system suspend/resume helpers. On plug-in,
+drm_atomic_helper_resume() first runs drm_mode_config_reset(), which frees
+every plane, crtc and connector state without taking a lock. That is meant for
+a system waking up, with no userspace running. Here Kodi can be in the middle
+of a commit: seen on an AM9 Pro (2026-12-30) as the AVR dropped and restored
+HPD while the player thread set a connector property. swap_state warned that
+the state had changed under it, a refcount underflowed, and the next commits
+ran on freed memory until complete_signaling() oopsed and the box restarted.
+
+Commit the saved state under all modeset locks, without the reset: the
+hardware kept its registers through an unplug.
+---
+ drivers/drm/meson_hdmi.c | 34 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 33 insertions(+), 1 deletion(-)
+
+--- a/drivers/drm/meson_hdmi.c
++++ b/drivers/drm/meson_hdmi.c
+@@ -2560,7 +2560,39 @@
+ 	} else {
+ 		DRM_ERROR("Failed to init dc_cap property\n");
+ 	}
++}
++
++#ifdef CONFIG_CEC_NOTIFIER
++/*
++ * drm_mode_config_helper_resume() for a cable that is back, not a system that
++ * woke up. Userspace runs here, and drm_atomic_helper_resume() starts with
++ * drm_mode_config_reset(), which frees every plane, crtc and connector state
++ * without a lock: a commit under way then goes on with freed states. The
++ * hardware kept its registers, so there is nothing to reset. Commit the saved
++ * state over the current one, under all modeset locks.
++ */
++static int meson_hdmitx_hpd_resume(struct drm_device *drm)
++{
++	struct drm_atomic_state *state = drm->mode_config.suspend_state;
++	struct drm_modeset_acquire_ctx ctx;
++	int ret;
++
++	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
++	ret = drm_atomic_helper_commit_duplicated_state(state, &ctx);
++	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
++	if (ret)
++		DRM_ERROR("hpd: the state from before the unplug is not restored (%d)\n", ret);
++
++	drm->mode_config.suspend_state = NULL;
++	drm_atomic_state_put(state);
++
++	drm_fb_helper_set_suspend_unlocked(drm->fb_helper, 0);
++	if (drm->mode_config.poll_enabled)
++		drm_kms_helper_poll_enable(drm);
++
++	return ret;
+ }
++#endif
+ 
+ static void meson_hdmitx_hpd_cb(void *data)
+ {
+@@ -2598,7 +2630,7 @@
+ 		cec_notifier_set_phys_addr_from_edid(am_hdmi->cec_notifier,
+ 						     pedid);
+ 		if (mode_config.suspend_state)
+-			drm_mode_config_helper_resume(drm);
++			meson_hdmitx_hpd_resume(drm);
+ 	} else {
+ 		DRM_DEBUG("%s[%d]\n", __func__, __LINE__);
+ 		cec_notifier_set_phys_addr(am_hdmi->cec_notifier,

@@ -226,4 +226,5 @@ drivers/media/enhancement/amdolby_vision/amdv_film.h:#define FILM_FRAME_FMT2 0x0
 
 # --- 9028: a plugged-in cable does not free display states in use -------------
 drivers/drm/meson_hdmi.c:	ret = drm_atomic_helper_commit_duplicated_state(state, &ctx);:1
-drivers/drm/meson_hdmi.c:			meson_hdmitx_hpd_resume(drm);:1
+drivers/drm/meson_hdmi.c:		meson_hdmitx_hpd_resume(drm);:1
+drivers/drm/meson_hdmi.c:		meson_hdmitx_hpd_suspend(drm);:1

@@ -12,19 +12,23 @@ ran on freed memory until complete_signaling() oopsed and the box restarted.
 
 Commit the saved state under all modeset locks, without the reset: the
 hardware kept its registers through an unplug.
----
- drivers/drm/meson_hdmi.c | 34 +++++++++++++++++++++++++++++++++-
- 1 file changed, 33 insertions(+), 1 deletion(-)
 
+The callback also runs without a lock of its own, so two can overlap. Both then
+committed and released the same saved state (seen after 200 fake_plug cycles
+met by a real one). One at a time now, and the saved state is taken once.
+---
 --- a/drivers/drm/meson_hdmi.c
 +++ b/drivers/drm/meson_hdmi.c
-@@ -2560,7 +2560,39 @@
+@@ -2560,8 +2560,62 @@
  	} else {
  		DRM_ERROR("Failed to init dc_cap property\n");
  	}
 +}
 +
 +#ifdef CONFIG_CEC_NOTIFIER
++/* one hotplug at a time: the callers hold no lock, and suspend_state has one owner */
++static DEFINE_MUTEX(hpd_state_lock);
++
 +/*
 + * drm_mode_config_helper_resume() for a cable that is back, not a system that
 + * woke up. Userspace runs here, and drm_atomic_helper_resume() starts with
@@ -33,37 +37,72 @@ hardware kept its registers through an unplug.
 + * hardware kept its registers, so there is nothing to reset. Commit the saved
 + * state over the current one, under all modeset locks.
 + */
-+static int meson_hdmitx_hpd_resume(struct drm_device *drm)
++static void meson_hdmitx_hpd_resume(struct drm_device *drm)
 +{
-+	struct drm_atomic_state *state = drm->mode_config.suspend_state;
 +	struct drm_modeset_acquire_ctx ctx;
++	struct drm_atomic_state *state;
 +	int ret;
++
++	mutex_lock(&hpd_state_lock);
++	state = drm->mode_config.suspend_state;
++	drm->mode_config.suspend_state = NULL;
++	if (!state)
++		goto unlock;
 +
 +	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
 +	ret = drm_atomic_helper_commit_duplicated_state(state, &ctx);
 +	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
 +	if (ret)
 +		DRM_ERROR("hpd: the state from before the unplug is not restored (%d)\n", ret);
-+
-+	drm->mode_config.suspend_state = NULL;
 +	drm_atomic_state_put(state);
 +
 +	drm_fb_helper_set_suspend_unlocked(drm->fb_helper, 0);
 +	if (drm->mode_config.poll_enabled)
 +		drm_kms_helper_poll_enable(drm);
-+
-+	return ret;
++unlock:
++	mutex_unlock(&hpd_state_lock);
  }
-+#endif
  
++static void meson_hdmitx_hpd_suspend(struct drm_device *drm)
++{
++	struct drm_atomic_state *old;
++
++	mutex_lock(&hpd_state_lock);
++	/* a second unplug without a plug between them replaces the saved state */
++	old = drm->mode_config.suspend_state;
++	drm->mode_config.suspend_state = NULL;
++	if (drm_mode_config_helper_suspend(drm))
++		DRM_ERROR("hpd: the display is not suspended\n");
++	if (old)
++		drm_atomic_state_put(old);
++	mutex_unlock(&hpd_state_lock);
++}
++#endif
++
  static void meson_hdmitx_hpd_cb(void *data)
  {
-@@ -2598,7 +2630,7 @@
+ 	struct am_hdmi_tx *am_hdmi = (struct am_hdmi_tx *)data;
+@@ -2573,7 +2627,6 @@
+ 	struct edid *pedid;
+ #endif
+ 	struct drm_device *drm = connector->dev;
+-	struct drm_mode_config mode_config = drm->mode_config;
+ 	u8 *edid_raw_buf = NULL;
+ 	int edid_raw_len;
+ 
+@@ -2597,13 +2650,12 @@
+ 		pedid = (struct edid *)hdmitx_get_raw_edid(tx_comm);
  		cec_notifier_set_phys_addr_from_edid(am_hdmi->cec_notifier,
  						     pedid);
- 		if (mode_config.suspend_state)
+-		if (mode_config.suspend_state)
 -			drm_mode_config_helper_resume(drm);
-+			meson_hdmitx_hpd_resume(drm);
++		meson_hdmitx_hpd_resume(drm);
  	} else {
  		DRM_DEBUG("%s[%d]\n", __func__, __LINE__);
  		cec_notifier_set_phys_addr(am_hdmi->cec_notifier,
+ 					   CEC_PHYS_ADDR_INVALID);
+-		drm_mode_config_helper_suspend(drm);
++		meson_hdmitx_hpd_suspend(drm);
+ 	}
+ #endif
+ 

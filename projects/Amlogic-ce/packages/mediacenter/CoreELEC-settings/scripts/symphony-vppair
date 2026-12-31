@@ -26,7 +26,10 @@ While paired:
     (its hint dolby_vision_film: the picture as the film holds it, Y Cb Cr
     for most titles, with the film's own matrices in the metadata).
   - the processor is told so every few seconds (POST /api/source/follow), and
-    its Dashboard shows this box as the source, paired.
+    its Dashboard shows this box as the source, paired. With it goes
+    whether Kodi plays a video, and at once when that changes: with none
+    playing the processor takes the picture for Kodi's menus, a 16:9 frame,
+    not for more of the last film.
   - the part of the frame the processor puts on the screen (its `visible`
     event and GET /api/status geometry.visible) is written to
     /run/symphony-vp/visible, where Kodi reads it to keep subtitles and its
@@ -66,6 +69,7 @@ HINTS_S = 30            # how often the processor's hints are read while paired
 MISSES = 3              # checks in a row without this box's name end the pairing
 TUNNEL_LEASE_S = 30     # the direct tunnel goes off by itself this long after the last ask
 HTTP_S = 3
+STOP_S = 1.0            # no video for this long: playback has ended (not between two items)
 
 # Kodi's Dolby Vision Mode (coreelec.amlogic.dolbyvisionled)
 DV_TV_LED, DV_PLAYER_LED, DV_AUTO = 0, 1, 2
@@ -187,6 +191,34 @@ class Kodi:
 
     def set(self, setting, value):
         return self.call('Settings.SetSettingValue', {'setting': setting, 'value': value}) is True
+
+    def playing(self):
+        """Is a video playing (or paused)? None: Kodi is not there."""
+        r = self.call('Player.GetActivePlayers')
+        if not isinstance(r, list):
+            return None
+        return any(isinstance(p, dict) and p.get('type') == 'video' for p in r)
+
+    def watch(self, changed):
+        """Calls `changed` at each player notification Kodi sends, until the
+        connection ends."""
+        with socket.create_connection(self.addr, self.timeout) as s:
+            s.settimeout(None)
+            buf, dec = '', json.JSONDecoder()
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    return
+                buf += chunk.decode('utf-8', 'replace')
+                while buf.lstrip():
+                    try:
+                        obj, used = dec.raw_decode(buf.lstrip())
+                    except ValueError:
+                        break                   # not whole yet
+                    buf = buf.lstrip()[used:]
+                    if isinstance(obj, dict) and obj.get('method') in (
+                            'Player.OnPlay', 'Player.OnAVStart', 'Player.OnStop'):
+                        changed()
 
 
 # ---- finding processors ---------------------------------------------------------
@@ -310,6 +342,8 @@ class Pair:
         self.tunnel = False             # this service holds the direct tunnel on
         self.film = False               # ... with the film's own colour format
         self.visible = None             # the visible file's text now
+        self.playing = None             # Kodi plays a video, as the processor is told (None: not known)
+        self.quiet_since = None         # no video seen since, while `playing` still says one
         self.journal = self._load_journal()
         self.listener = None
 
@@ -370,6 +404,7 @@ class Pair:
                   'can_name_itself': self.spd_ok, 'hints': self.hints,
                   'settings': {k: v for k, v in self.journal.items()},
                   'dolby_vision_direct': self.tunnel, 'dolby_vision_film': self.film,
+                  'playing': self.playing,
                   'visible': self.visible.split() if self.visible else None}
         self._write('state.json', json.dumps(st) + '\n')
 
@@ -536,6 +571,49 @@ class Pair:
         src = (st.get('input') or {}).get('source') or {}
         return st if src.get('product') == self.token else None
 
+    def look(self):
+        """Reads whether Kodi plays a video. The end of one is believed after
+        STOP_S: between two items of a playlist none plays for a moment.
+        True while such an end is waited for."""
+        now, playing = self.clock(), self.kodi.playing()
+        with self.lock:
+            if playing is False and self.playing:
+                if self.quiet_since is None:
+                    self.quiet_since = now
+                if now - self.quiet_since < STOP_S:
+                    return True
+            self.quiet_since = None
+            self.playing = playing
+        return False
+
+    def follow(self):
+        """Tells the processor that this box follows it, and whether it plays."""
+        with self.lock:
+            host, playing = self.host, self.playing
+        if not host:
+            return
+        body = {'product': self.token, 'name': PLAYER_NAME}
+        if playing is not None:
+            body['playing'] = playing
+        self.fetch(base_url(host) + '/api/source/follow', body)
+
+    def player_changed(self):
+        """Kodi said that playback began or ended: the processor is told now."""
+        was = self.playing
+        while self.look():
+            time.sleep(STOP_S / 4)
+        if self.playing != was:
+            self.follow()
+
+    def watch_player(self):
+        while True:
+            try:
+                self.kodi.watch(self.player_changed)
+            except Exception as e:              # Kodi not there yet, or gone: again
+                if not isinstance(e, OSError):
+                    log('player: %r' % (e,))
+            time.sleep(2)
+
     def pair(self, hp, status):
         with self.lock:
             self.host, self.misses, self.since = hp, 0, round(time.time())
@@ -612,7 +690,8 @@ class Pair:
                     break
         if self.host:
             # tell the processor: its Dashboard shows the source as paired
-            self.fetch(base_url(self.host) + '/api/source/follow', {'product': self.token, 'name': PLAYER_NAME})
+            self.look()
+            self.follow()
             if self.hints_at is None or now - self.hints_at >= HINTS_S:
                 h = self.fetch(base_url(self.host) + '/api/source_hints')
                 if isinstance(h, dict):
@@ -629,6 +708,7 @@ class Pair:
 def main():
     pair = Pair(Kodi())
     log('started, name %r' % pair.token)
+    threading.Thread(target=pair.watch_player, daemon=True, name='player').start()
     while True:
         try:
             pair.tick()

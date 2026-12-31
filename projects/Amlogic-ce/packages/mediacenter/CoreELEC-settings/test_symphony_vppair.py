@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import socket
 import struct
 import sys
 import tempfile
@@ -132,6 +133,7 @@ class FakeKodi:
                          'coreelec.amlogic.dolbyvision.vs10.dv': 0}
         self.settings.update(settings)
         self.own = dict(self.settings)
+        self.video = False
         self.writes = []
 
     def get(self, sid):
@@ -143,6 +145,10 @@ class FakeKodi:
         self.settings[sid] = value
         self.writes.append((sid, value))
         return True
+
+
+    def playing(self):
+        return self.video if self.up else None
 
 
 class Rig:
@@ -281,7 +287,7 @@ def test_pairing():
             rig.tick(31)
             check(rig.tunnel[-1] == {'direct': True, 'film': False, 'lease_s': 30} and rig.state()['dolby_vision_film'] is False,
                   'and withdrawn when it no longer asks')
-            check(mine.followed and all(f == {'product': 'CE-0123456789ab', 'name': 'Symphony CoreELEC'} for f in mine.followed) and other.followed == [],
+            check(mine.followed and all(f == {'product': 'CE-0123456789ab', 'name': 'Symphony CoreELEC', 'playing': False} for f in mine.followed) and other.followed == [],
                   'the processor it feeds is told so, and no other')
             check(rig.read('visible') == '0.0000 0.1296 1.0000 0.7407\n', 'the visible file has the processor\'s rectangle')
             # an event moves it at once, without waiting for the next check
@@ -445,6 +451,70 @@ def test_the_journal_outlives_kodi_writing_its_file():
             vp.close()
 
 
+def test_the_processor_is_told_what_plays():
+    vp = FakeVP()
+    vp.product = 'CE-0123456789ab'
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            rig = Rig(tmp, [vp])
+            said = lambda: [b.get('playing') for b in vp.followed]
+            rig.tick()
+            check(said() == [False], 'paired with nothing playing: said so')
+            rig.kodi.video = True
+            rig.pair.player_changed()
+            check(said() == [False, True], 'a film starts: said at once')
+            # between two items of a playlist: no end is told
+            rig.kodi.video = False
+            check(rig.pair.look() is True and rig.pair.playing is True, 'no video for a moment: not the end yet')
+            rig.kodi.video = True
+            check(rig.pair.look() is False and rig.pair.playing is True, 'the next item: still playing')
+            rig.kodi.video = False
+            rig.pair.look()
+            rig.now += 2
+            rig.pair.player_changed()
+            check(said() == [False, True, False], 'the film ended: said')
+            rig.kodi.up = False
+            rig.tick()
+            check(vp.followed[-1] == {'product': 'CE-0123456789ab', 'name': vppair.PLAYER_NAME},
+                  'Kodi not there: nothing is said of playing')
+            rig.pair.host = None
+            n0 = len(vp.followed)
+            rig.kodi.up = rig.kodi.video = True
+            rig.pair.player_changed()
+            check(len(vp.followed) == n0, 'not paired: no one is told')
+        finally:
+            rig.pair.host = None
+            vp.close()
+
+
+def test_kodi_player_over_the_socket():
+    srv = socket.create_server(('127.0.0.1', 0))
+    kodi = vppair.Kodi(srv.getsockname())
+
+    def serve():
+        for answer in ([{'playerid': 1, 'type': 'video'}], [{'playerid': 0, 'type': 'audio'}], []):
+            c, _ = srv.accept()
+            req = json.loads(c.recv(4096))
+            c.sendall(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': answer}).encode())
+            c.close()
+        c, _ = srv.accept()
+        text = ''.join(json.dumps({'jsonrpc': '2.0', 'method': m, 'params': {}}) for m in
+                       ('Player.OnPlay', 'GUI.OnScreensaverActivated', 'Player.OnStop'))
+        c.sendall(text[:30].encode())           # one split over two reads
+        time.sleep(0.1)
+        c.sendall(text[30:].encode())
+        c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        check([kodi.playing() for _ in range(3)] == [True, False, False], 'a video plays; music and nothing are not one')
+        heard = []
+        kodi.watch(lambda: heard.append(1))
+        check(len(heard) == 2, 'the player\'s start and stop are heard, nothing else')
+    finally:
+        srv.close()
+    check(kodi.playing() is None, 'Kodi not there: not known')
+
+
 def test_no_spd():
     vp = FakeVP()
     vp.product = 'CE-0123456789ab'
@@ -465,6 +535,8 @@ test_mdns()
 test_pairing()
 test_leftover_journal_and_kodi_away()
 test_the_journal_outlives_kodi_writing_its_file()
+test_the_processor_is_told_what_plays()
+test_kodi_player_over_the_socket()
 test_no_spd()
 print('%d checks, %d failed' % (n, fails))
 sys.exit(1 if fails else 0)

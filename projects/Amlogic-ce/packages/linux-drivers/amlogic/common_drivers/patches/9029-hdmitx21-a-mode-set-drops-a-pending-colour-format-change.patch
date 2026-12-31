@@ -1,0 +1,68 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: hdmitx21: a mode set drops a colour format change asked for before it
+
+With config_csc_en the driver changes the link's colour format without a
+mode set: 8-bit 4:4:4 or RGB to 4:2:2 12-bit when HDR starts, and back when
+it ends (CONFIG_CSC). The change is only noted where it is asked for and
+done two vsyncs later, in the interrupt: the AVI InfoFrame, then
+VPU_HDMI_FMT_CTRL.
+
+A mode set in those two frames did not cancel it. A display that stops
+offering Dolby Vision in the middle of a Dolby Vision film (a video
+processor switched to pass-through re-announces itself with the display's
+own EDID) has the player go 4:4:4 10-bit, 4:4:4 8-bit and 4:2:2 12-bit within
+90 ms. The SDR packet after the 8-bit mode asks for "back to 4:4:4 8-bit";
+45 ms later the 4:2:2 12-bit mode is set, and 40 ms after that the interrupt
+writes the 8-bit mode's format stage under it. The link then says 4:2:2
+12-bit and carries 4:4:4 samples: Cr in both chroma places and Cb's bits in
+the low nibbles, a purple and green picture until playback is started
+again.
+
+Seen on an AM9 Pro (S6) into a SymphonyVP, 2026-12-30, five times in five:
+VPU_HDMI_FMT_CTRL read 0x00800408 (4:4:4, 8-bit) under a link the driver
+reported as YUV422 12-bit; written by hand to 0x00800009 the picture was
+right at once.
+
+The mode set now drops a pending change, and the interrupt drops one when
+the mode is not an 8-bit one, which every such change starts from.
+---
+ drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c | 9 +++++++++
+ drivers/media/vout/hdmitx21/hw/interrupts.c | 9 +++++++++
+ 2 files changed
+
+--- a/drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c
++++ b/drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c
+@@ -3964,6 +3964,15 @@
+ 	HDMITX_INFO(" config hdmitx IP vic = %d cd:%d cs: %d\n",
+ 		para->timing.vic, para->cd, para->cs);
+ 
++	/* Symphony: a colour format change asked for before this mode set
++	 * (CONFIG_CSC, done two vsyncs later) belongs to the mode before it.
++	 */
++	if (hdev->tx_comm.csc_config_in_next_frame) {
++		hdev->tx_comm.csc_config_in_next_frame = false;
++		HDMITX_INFO("WIRE: pending colour format change %u dropped by the mode set\n",
++			    hdev->tx_comm.output_color_format & 0xf);
++	}
++
+ 	config_hdmi21_tx(hdev);
+ }
+ 
+--- a/drivers/media/vout/hdmitx21/hw/interrupts.c
++++ b/drivers/media/vout/hdmitx21/hw/interrupts.c
+@@ -477,6 +477,15 @@
+ 		hdev->tx_comm.tx_hw->tmds_phy_op = TMDS_PHY_NONE;
+ 	}
+ 
++	/* Symphony: every such change starts from an 8-bit mode (4:4:4 or RGB
++	 * to 4:2:2 12-bit for HDR, and back). Over any other mode it would
++	 * write the 8-bit mode's format stage under a link that is not one:
++	 * a 4:2:2 12-bit link then carries 4:4:4 samples, Cr in both of its
++	 * chroma places (a purple and green picture).
++	 */
++	if (hdev->tx_comm.csc_config_in_next_frame &&
++	    hdev->tx_comm.fmt_para.cd != COLORDEPTH_24B)
++		hdev->tx_comm.csc_config_in_next_frame = false;
+ 	if (hdev->tx_comm.csc_config_in_next_frame) {
+ 		/*
+ 		 * avi infoframe takes effect on the next frame, so it needs

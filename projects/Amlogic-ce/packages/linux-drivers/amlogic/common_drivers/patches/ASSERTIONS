@@ -88,10 +88,10 @@ drivers/media/enhancement/amdolby_vision/amdv.c:el_missing = req.dv_enhance_exis
 drivers/media/enhancement/amdolby_vision/amdv.c:el_halfsize_flag = dv_inst[dv_id].el_halfsize_flag;:1
 drivers/media/enhancement/amdolby_vision/amdv.c:if (el_missing) {:1
 # Aggregate count, kept deliberately: 4 of these are pre-existing upstream
-# sites (amdv.c ~8452, ~8748, ~10078, ~11089) and only one is ours. It earns its
-# place as the hunk TAIL guard - a truncation after `el_flag = 0;` drops it to 4
+# sites (amdv.c ~8452, ~8748, ~10078, ~11089), one is 0012's and one is 9021's. It earns its
+# place as the hunk TAIL guard - a truncation after `el_flag = 0;` drops it to 5
 # - but upstream churn will move it, so read the sites before editing the number.
-drivers/media/enhancement/amdolby_vision/amdv.c:el_halfsize_flag = 0;:5
+drivers/media/enhancement/amdolby_vision/amdv.c:el_halfsize_flag = 0;:6
 
 
 # 0013: realign the EL queue at the moment of pairing (put totals + held misses)
@@ -151,21 +151,12 @@ drivers/drm/meson_plane.c:if ((plane_info->dst_y + plane_info->dst_h) > vlimit) 
 # --- 9009: the VPP loopback captures 1080p frame packing ----------------------
 drivers/media/vin/tvin/vdin/vdin_v4l2_if.c:			TVIN_SIG_FMT_HDMI_1920X1080P_24HZ_FRAME_PACKING;:1
 
-# --- 9010: hdmitx21 holds audio muted across a format change ----------------
-drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:module_param(aud_fmt_settle_ms, uint, 0644);:1
-drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:mod_delayed_work(system_wq, &aud_settle_work,:1
-drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:module_param(aud_fmt_settle_any, uint, 0644);:1
-
 # --- 9011: frame-packed MVC, VD2 reads its eye linearly, not through AFBC ---
 drivers/media/video_sink/video_hw.c:				(vd_layer[1].vd_afbc_reg.afbc_top_ctrl,:1
 
 # --- 9012: a held miss is owed one EL (dvel_settled_bl) -----------------------
 drivers/media/enhancement/amdolby_vision/amdv.c:static struct vframe_s *dvel_settled_bl[16];:1
 drivers/media/enhancement/amdolby_vision/amdv.c:			dvel_settle_locked(owing[i]);:1
-
-# --- 9013: the audio settle spares a path being prepared, unmutes via the mask -
-drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:	if (hdev->tx_comm.cur_audio_param.type == CT_PREPARE) {:1
-drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:	cancel_delayed_work_sync(&aud_settle_work);:1
 
 # --- 9014: the delayed HDR10+ VSIF clear spares a DV VSIF ---------------------
 drivers/media/vout/hdmitx21/hdmi_tx_main.c:	cancel_delayed_work_sync(&hdev->work_hdr_disable);:1
@@ -228,3 +219,7 @@ drivers/media/enhancement/amdolby_vision/amdv_film.h:#define FILM_FRAME_FMT2 0x0
 drivers/drm/meson_hdmi.c:	ret = drm_atomic_helper_commit_duplicated_state(state, &ctx);:1
 drivers/drm/meson_hdmi.c:		meson_hdmitx_hpd_resume(drm);:1
 drivers/drm/meson_hdmi.c:		meson_hdmitx_hpd_suspend(drm);:1
+
+# --- 9029: a mode set drops a pending colour format change --------------------
+drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:		HDMITX_INFO("WIRE: pending colour format change %u dropped by the mode set\n",:1
+drivers/media/vout/hdmitx21/hw/interrupts.c:	    hdev->tx_comm.fmt_para.cd != COLORDEPTH_24B):1

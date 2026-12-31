@@ -497,13 +497,19 @@ def write_status(status):
 
 
 def read_status():
+    # The thread before the file: an install that ends between the two has
+    # written its result by the time the file is read. The other way round the
+    # file said 'running', the thread was gone, and an install that had just
+    # finished was reported as interrupted.
+    t = _install_thread
+    gone = t is None or (t.ident is not None and not t.is_alive())
     try:
         with open(INSTALL_STATUS) as f:
             status = json.load(f)
     except (OSError, ValueError):
         return None
-    t = _install_thread
-    if status.get('state') == 'running' and (t is None or (t.ident is not None and not t.is_alive())):
+    # (another thread by now: start_install began one, and 'running' is its)
+    if status.get('state') == 'running' and gone and _install_thread is t:
         # This process restarted mid-install: nothing is waiting on it.
         # (A thread not yet started - ident None - is start_install between
         # writing 'running' and starting it.)

@@ -209,8 +209,49 @@ def stick_image(installer=STUB_X, payload=None, extra=b'X' * 5000, drop=None, fa
     return gzip.compress(raw, 1), payload
 
 
+def test_an_install_that_ends_during_a_status_read():
+    """The install thread writes its result and ends while the page asks: the
+    page gets the result, never "interrupted". One that really is gone with
+    'running' on disk still reads as interrupted."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader('sw_status', SERVER)
+    w = importlib.util.module_from_spec(importlib.util.spec_from_loader('sw_status', loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(w)
+    with tempfile.TemporaryDirectory() as d:
+        w.INSTALL_STATUS = os.path.join(d, 'install.status')
+
+        def write(state):
+            with open(w.INSTALL_STATUS, 'w') as f:
+                json.dump({'state': state}, f)
+
+        class Ending:
+            ident = 1
+
+            def is_alive(self):         # it ends just as it is looked at
+                write('done')
+                return False
+
+        class Gone:
+            ident = 1
+
+            def is_alive(self):
+                return False
+        write('running')
+        w._install_thread = Ending()
+        check(w.read_status().get('state') == 'done', 'an install that ends during a status read: its own result')
+        write('running')
+        w._install_thread = Gone()
+        s = w.read_status()
+        check(s['state'] == 'error' and 'interrupted' in s['error'], 'one that is gone without a result: interrupted')
+        w._install_thread = None
+        check(w.read_status()['state'] == 'error', 'and so after the server restarted')
+
+
 def main():
     mdns_parser_tests()
+    test_an_install_that_ends_during_a_status_read()
     tmp = tempfile.mkdtemp()
     flash = os.path.join(tmp, 'flash')
     data = os.path.join(tmp, 'storage', 'symphony')

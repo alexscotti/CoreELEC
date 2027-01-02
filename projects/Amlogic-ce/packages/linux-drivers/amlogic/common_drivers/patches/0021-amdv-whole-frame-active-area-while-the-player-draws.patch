@@ -1,0 +1,100 @@
+From: Alex Scotti <alexscotti@gmail.com>
+Subject: amdv: the metadata sent on names the whole frame while the player draws
+
+A display shows nothing outside the active area a Dolby Vision picture's
+metadata names (its level 5 block: the film's black bars). The metadata this
+driver sends with a standard ("TV-led") picture carries the film's own
+blocks (source_meta_copy), so what the player draws in the bars was not
+shown: seen 2027-01-01 on a Hisense television, Kodi's "Paused" bar over a
+2.39 film, through a video processor that passes the picture on and by the
+same metadata.
+
+The driver cannot tell when the player draws: the graphics layer reads as on
+through a whole film. dolby_vision_gui_on (0 at boot) is for the player to
+set while it has a menu, its seek bar or a subtitle on screen: the level 5
+block sent on is then left 0, right 0, top 0, bottom 0. A change runs the
+control path again for the frame on screen, so a paused film follows.
+
+diff -ruN a/drivers/media/enhancement/amdolby_vision/amdv.c b/drivers/media/enhancement/amdolby_vision/amdv.c
+--- a/drivers/media/enhancement/amdolby_vision/amdv.c	2027-01-01 20:21:09
++++ b/drivers/media/enhancement/amdolby_vision/amdv.c	2027-01-01 20:21:09
+@@ -748,6 +748,33 @@
+ static bool force_toggle_once;
+ static bool force_toggle_each_vsync;
+ 
++/* Symphony: the player has something of its own on screen over the film (a
++ * menu, its seek bar, a subtitle): Kodi sets it, and clears it. A display
++ * shows nothing outside the active area a Dolby Vision picture's metadata
++ * names (its level 5: the film's black bars), so what the player draws in
++ * the bars was not there (seen 2027-01-01 on a Hisense television: Kodi's
++ * "Paused" bar over a 2.39 film). While it is set the metadata sent on names
++ * the whole frame. A write runs the control path again for the frame on
++ * screen, so a paused film follows at once.
++ */
++static bool dolby_vision_gui_on;
++static int dolby_vision_gui_on_set(const char *val, const struct kernel_param *kp)
++{
++	bool was = dolby_vision_gui_on;
++	int ret = param_set_bool(val, kp);
++
++	if (!ret && was != dolby_vision_gui_on)
++		force_toggle_once = true;
++	return ret;
++}
++
++static const struct kernel_param_ops dolby_vision_gui_on_ops = {
++	.set = dolby_vision_gui_on_set,
++	.get = param_get_bool,
++};
++module_param_cb(dolby_vision_gui_on, &dolby_vision_gui_on_ops, &dolby_vision_gui_on, 0664);
++MODULE_PARM_DESC(dolby_vision_gui_on, "\n the player draws over the film: the Dolby Vision metadata sent on names the whole frame\n");
++
+ u32 hlg_max = HLG_MAX;
+ u32 hlg_min = HLG_MIN;
+ 
+@@ -11407,6 +11434,36 @@
+ 	return byte_size;
+ }
+ 
++/* Symphony: the level 5 block of a metadata payload (ETSI format: 70 bytes, a
++ * block count, then blocks of a 4-byte length, a level and that many bytes)
++ * set to no bars: left, right, top and bottom 0. Nothing is changed in a
++ * payload that is not shaped so.
++ */
++static void meta_whole_frame(unsigned char *md, size_t size)
++{
++	size_t o = ETSI_META_OFFSET;
++	unsigned int blocks, i;
++
++	if (size < ETSI_META_OFFSET + 1)
++		return;
++	blocks = md[o++];
++	for (i = 0; i < blocks; i++) {
++		size_t len;
++
++		if (o + 5 > size)
++			return;
++		len = ((size_t)md[o] << 24) | ((size_t)md[o + 1] << 16) |
++		      ((size_t)md[o + 2] << 8) | md[o + 3];
++		if (len > size || o + 5 + len > size)
++			return;
++		if (md[o + 4] == 5 && len >= 8) {
++			memset(md + o + 5, 0, 8);
++			return;
++		}
++		o += 5 + len;
++	}
++}
++
+ // replace core register format meta levels in core_meta with orig meta from source.
+ #include "amdv_film.h"
+ 
+@@ -11452,6 +11509,8 @@
+ 
+ 	// Copy num_ext_blocks + extension metadata blocks from source
+ 	memcpy(combo_meta_buffer + ETSI_META_OFFSET, orig_meta_buffer + ETSI_META_OFFSET, orig_meta_size - ETSI_META_OFFSET);
++	if (dolby_vision_gui_on)	/* what the player draws in the bars is to be seen */
++		meta_whole_frame(combo_meta_buffer, orig_meta_size);
+ 
+ 	if ((debug_dolby & 4) && dump_enable)
+ 		dump_buffer("combined metadata", combo_meta_buffer, orig_meta_size);

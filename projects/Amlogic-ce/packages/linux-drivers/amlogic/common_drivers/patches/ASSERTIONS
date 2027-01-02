@@ -223,3 +223,7 @@ drivers/drm/meson_hdmi.c:		meson_hdmitx_hpd_suspend(drm);:1
 # --- 9029: a mode set drops a pending colour format change --------------------
 drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c:		HDMITX_INFO("WIRE: pending colour format change %u dropped by the mode set\n",:1
 drivers/media/vout/hdmitx21/hw/interrupts.c:	    hdev->tx_comm.fmt_para.cd != COLORDEPTH_24B):1
+
+# --- 0021: the whole frame active while the player draws ----------------------
+drivers/media/enhancement/amdolby_vision/amdv.c:module_param_cb(dolby_vision_gui_on, &dolby_vision_gui_on_ops, &dolby_vision_gui_on, 0664);:1
+drivers/media/enhancement/amdolby_vision/amdv.c:		meta_whole_frame(combo_meta_buffer, orig_meta_size);:1
